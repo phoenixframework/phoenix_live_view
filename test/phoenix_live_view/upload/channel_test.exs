@@ -178,6 +178,17 @@ defmodule Phoenix.LiveView.UploadChannelTest do
     unlink(channel_pid, lv)
   end
 
+  # BEAM may send a monitor only when the monitoring process is scheduled
+  # out or sends another signal to the same process, so a process that we
+  # kill next can take the monitored one down first, and the monitor then
+  # reports :noproc. A call to the monitored process puts the monitor in
+  # place before that.
+  defp monitor!(pid) do
+    ref = Process.monitor(pid)
+    _ = :sys.get_state(pid)
+    ref
+  end
+
   def unlink(channel_pid, %Phoenix.LiveViewTest.View{} = lv) do
     Process.flag(:trap_exit, true)
     Process.unlink(UploadLive.proxy_pid(lv))
@@ -430,7 +441,7 @@ defmodule Phoenix.LiveView.UploadChannelTest do
         assert %{"myfile1.jpeg" => channel_pid} = UploadClient.channel_pids(avatar)
 
         unlink(channel_pid, lv, avatar)
-        Process.monitor(channel_pid)
+        monitor!(channel_pid)
         Process.exit(lv.pid, :kill)
         assert_receive {:DOWN, _ref, :process, ^channel_pid, :killed}
       end
@@ -443,7 +454,7 @@ defmodule Phoenix.LiveView.UploadChannelTest do
 
         lv_pid = lv.pid
         unlink(channel_pid, lv, avatar)
-        Process.monitor(lv_pid)
+        monitor!(lv_pid)
         Process.exit(channel_pid, :kill)
 
         assert_receive {:DOWN, _ref, :process, ^lv_pid,
@@ -1177,7 +1188,7 @@ defmodule Phoenix.LiveView.UploadChannelTest do
         assert %{"foo.jpeg" => channel_pid} = UploadClient.channel_pids(avatar)
 
         unlink(channel_pid, lv, avatar)
-        Process.monitor(channel_pid)
+        monitor!(channel_pid)
         Process.exit(lv.pid, :kill)
 
         assert_receive {:write_chunk, _chunk1}
