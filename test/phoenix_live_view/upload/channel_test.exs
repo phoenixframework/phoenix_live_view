@@ -905,6 +905,10 @@ defmodule Phoenix.LiveView.UploadChannelTest do
 
       @tag allow: [max_entries: 1, chunk_size: 20, accept: :any]
       test "consume_uploaded_entries raises when upload is still in progress", %{lv: lv} do
+        # The LiveView crashes in the call below, and its exit reaches this
+        # process through the test proxy too, at any point after the catch.
+        Process.flag(:trap_exit, true)
+
         avatar =
           file_input(lv, "form", :avatar, [
             %{name: "foo.jpeg", content: String.duplicate("0", 100)}
@@ -926,6 +930,10 @@ defmodule Phoenix.LiveView.UploadChannelTest do
 
       @tag allow: [max_entries: 1, chunk_size: 20, accept: :any]
       test "consume_uploaded_entry raises when upload is still in progress", %{lv: lv} do
+        # The LiveView crashes in the call below, and its exit reaches this
+        # process through the test proxy too, at any point after the catch.
+        Process.flag(:trap_exit, true)
+
         avatar =
           file_input(lv, "form", :avatar, [
             %{name: "foo.jpeg", content: String.duplicate("0", 100)}
