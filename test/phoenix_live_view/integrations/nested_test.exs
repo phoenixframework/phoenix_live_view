@@ -179,49 +179,47 @@ defmodule Phoenix.LiveView.NestedTest do
     @tag session: %{nest: []}
     test "refute_redirect", %{conn: conn} do
       {:ok, thermo_view, _html} = live(conn, "/thermo")
+      assert refute_redirected(thermo_view) == :ok
 
-      clock_view = find_live_child(thermo_view, "clock")
+      # The test proxy sends the redirect to the test process and then stops.
+      {_ref, _topic, proxy_pid} = thermo_view.proxy
+      proxy_ref = Process.monitor(proxy_pid)
 
       send(
-        clock_view.pid,
+        find_live_child(thermo_view, "clock").pid,
         {:run,
          fn socket ->
            {:noreply, LiveView.push_navigate(socket, to: "/some_url")}
          end}
       )
 
-      refute_redirected(thermo_view, "/not_going_here")
+      assert_receive {:DOWN, ^proxy_ref, :process, _, _}
+
+      assert refute_redirected(thermo_view, "/not_going_here") == :ok
+
+      assert_raise ArgumentError,
+                   ~r/not to redirect to "\/some_url", but got a redirect to "\/some_url"/,
+                   fn ->
+                     refute_redirected(thermo_view, "/some_url")
+                   end
+
+      {:ok, thermo_view, _html} = live(conn, "/thermo")
+
+      {_ref, _topic, proxy_pid} = thermo_view.proxy
+      proxy_ref = Process.monitor(proxy_pid)
 
       send(
-        clock_view.pid,
-        {:run,
-         fn socket ->
-           {:noreply, LiveView.push_navigate(socket, to: "/another_url")}
-         end}
-      )
-
-      try do
-        refute_redirected(thermo_view, "/another_url")
-      rescue
-        e ->
-          assert %ArgumentError{message: message} = e
-          assert message =~ "not to redirect to"
-      end
-
-      send(
-        clock_view.pid,
+        find_live_child(thermo_view, "clock").pid,
         {:run,
          fn socket ->
            {:noreply, LiveView.push_navigate(socket, to: "/any_url")}
          end}
       )
 
-      try do
+      assert_receive {:DOWN, ^proxy_ref, :process, _, _}
+
+      assert_raise ArgumentError, ~r/not to redirect, but got a redirect to "\/any_url"/, fn ->
         refute_redirected(thermo_view)
-      rescue
-        e ->
-          assert %ArgumentError{message: message} = e
-          assert message =~ "not to redirect, but got a redirect to /any_url"
       end
     end
 

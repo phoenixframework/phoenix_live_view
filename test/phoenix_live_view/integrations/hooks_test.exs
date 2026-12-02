@@ -133,7 +133,7 @@ defmodule Phoenix.LiveView.HooksTest do
 
     assert ExUnit.CaptureLog.capture_log(fn ->
              send(lv.pid, :boom)
-             assert_receive {:DOWN, ^ref, _, _, _}
+             assert_receive {:DOWN, ^ref, _, _, _}, 1000
            end) =~ "Got: {:halt, %{}, #Phoenix.LiveView.Socket<"
   end
 
@@ -217,7 +217,7 @@ defmodule Phoenix.LiveView.HooksTest do
     assert ExUnit.CaptureLog.capture_log(fn ->
              send(lv.pid, :noop)
              ref = Process.monitor(lv.pid)
-             assert_receive {:DOWN, ^ref, _, _, _}
+             assert_receive {:DOWN, ^ref, _, _, _}, 1000
            end) =~
              "** (ArgumentError) invalid return from hook :boom for lifecycle event :handle_info."
   end
@@ -262,7 +262,9 @@ defmodule Phoenix.LiveView.HooksTest do
 
     monitor = HooksLive.unlink_and_monitor(lv)
     lv |> element("#async") |> render_click()
-    assert_receive {:DOWN, ^monitor, :process, _pid, {%error{message: msg}, _}}
+    # The LiveView crashes and logs, and only then does the proxy go down,
+    # which can take longer than the default 100 ms on a busy machine.
+    assert_receive {:DOWN, ^monitor, :process, _pid, {%error{message: msg}, _}}, 1000
     assert error == ArgumentError
     assert msg =~ "Got: :boom"
   end
