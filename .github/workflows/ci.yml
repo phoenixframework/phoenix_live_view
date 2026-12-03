@@ -6,6 +6,12 @@ on:
     branches:
       - main
 
+concurrency:
+  # One group per PR number or pushed ref, so a newer commit cancels the older run.
+  # Runs on main get a unique group, so they are never cancelled.
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 jobs:
   mix_test:
     name: mix test (OTP ${{matrix.otp}} | Elixir ${{matrix.elixir}})
