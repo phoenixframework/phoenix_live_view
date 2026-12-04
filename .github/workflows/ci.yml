@@ -7,10 +7,11 @@ on:
       - main
 
 concurrency:
-  # One group per PR number or pushed ref, so a newer commit cancels the older run.
-  # Runs on main get a unique group, so they are never cancelled.
-  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A newer commit cancels the older in-progress run of the same PR.
+  # Non-PR events get a unique group keyed by run_id, so they are never cancelled
+  # and never replace a pending push.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mix_test:
