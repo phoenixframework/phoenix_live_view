@@ -6,6 +6,13 @@ on:
     branches:
       - main
 
+concurrency:
+  # A newer commit cancels the older in-progress run of the same PR.
+  # Non-PR events get a unique group keyed by run_id, so they are never cancelled
+  # and never replace a pending push.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mix_test:
     name: mix test (OTP ${{matrix.otp}} | Elixir ${{matrix.elixir}})
