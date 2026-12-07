@@ -9,6 +9,7 @@ import {
   KEYED,
   KEYED_COUNT,
   KEYED_MOVED,
+  ROOT,
   TEMPLATES,
 } from "phoenix_live_view/constants";
 
@@ -357,6 +358,36 @@ describe("Rendered", () => {
     <span>0: <b data-phx-id="c3-123" data-phx-component="3" data-phx-view="123">FROM index_1 world</b></span><span>1: <b data-phx-id="c4-123" data-phx-component="4" data-phx-view="123">FROM index_2 world</b></span>
   </p>
 </div>`.trim(),
+      );
+    });
+
+    test("skips function components a component diff did not touch", () => {
+      const functionComponent = (text: string) => ({
+        0: text,
+        [STATIC]: ["<p>", "</p>"],
+        [ROOT]: 1,
+      });
+      const rendered = new Rendered("123", {
+        0: 1,
+        [STATIC]: ["", ""],
+        [COMPONENTS]: {
+          1: {
+            0: functionComponent("first"),
+            1: functionComponent("second"),
+            [STATIC]: ["<div>", "", "</div>"],
+            [ROOT]: 1,
+          },
+        },
+      });
+      rendered.toString();
+
+      rendered.mergeDiff({ [COMPONENTS]: { 1: { 0: { 0: "changed" } } } });
+
+      expect(rendered.componentToString(1).buffer).toBe(
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123">' +
+          '<p data-phx-id="m1-123">changed</p>' +
+          '<p data-phx-id="m2-123" data-phx-skip></p>' +
+          "</div>",
       );
     });
 

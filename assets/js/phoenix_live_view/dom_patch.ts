@@ -145,7 +145,12 @@ export default class DOMPatch {
       const componentTarget = this.componentPatchTarget(targetContainer);
       // A deferred ancestor may already have removed this component. Don't
       // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
+      if (!componentTarget) {
+        // The render already cleared newRender, so force a full render if the
+        // component is added back.
+        view.resetComponentRender(this.targetCID);
+        return;
+      }
       targetContainer = componentTarget;
     }
 

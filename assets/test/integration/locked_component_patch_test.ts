@@ -55,6 +55,50 @@ describe("component patches inside nested locks", () => {
     expect(root.querySelector("#component")).toBeNull();
   });
 
+  // Rendering the ignored diff clears the change tracking of the component, so
+  // it must be rendered in full when it is added back.
+  test.each([
+    ["with a component diff", { c: { 1: { 0: "b" } } }, "b new"],
+    ["without a component diff", {}, "a new"],
+  ])(
+    "applies an ignored component diff when the component is added back %s",
+    (_label, componentDiff, expected) => {
+      socket = new LiveSocket("/live", Socket);
+      const root = rootContainer("");
+      root.setAttribute("data-phx-session", "session");
+      const view = simulateJoinedView(root, socket);
+      const conditional = () => ({ 0: 1, s: ["<section>", "</section>"] });
+      view.update(
+        {
+          0: conditional(),
+          s: ['<div id="outer">', "</div>"],
+          c: {
+            1: {
+              0: "a",
+              1: { 0: "old", s: ["<p>", "</p>"], r: 1 },
+              s: ['<div id="component">', " ", "</div>"],
+              r: 1,
+            },
+          },
+        },
+        [],
+      );
+      expect(root.querySelector("#component")!.textContent).toBe("a old");
+
+      const outer = root.querySelector("#outer")!;
+      view.putRef([{ el: outer, lock: true, loading: true }], "hold", "click");
+      // remove the component and update it while it is removed
+      view.update({ 0: "" }, []);
+      view.update({ c: { 1: { 1: { 0: "new" } } } }, []);
+      expect(root.querySelector("#component")!.textContent).toBe("a old");
+
+      // add it back before the lock is released
+      view.update({ 0: conditional(), ...componentDiff }, []);
+      view.undoRefs(0, "hold");
+      expect(root.querySelector("#component")!.textContent).toBe(expected);
+    },
+  );
+
   for (const prepareClone of [false, true]) {
     for (const lockComponent of [false, true]) {
       test.each([

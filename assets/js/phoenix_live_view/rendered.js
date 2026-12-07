@@ -285,7 +285,7 @@ export default class Rendered {
         const targetVal = target[key];
         if (isObject(val) && val[STATIC] === undefined && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, val, pruneMagicId);
-        } else if (val === undefined && isObject(targetVal)) {
+        } else if (pruneMagicId && val === undefined && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, {}, pruneMagicId);
         }
       }

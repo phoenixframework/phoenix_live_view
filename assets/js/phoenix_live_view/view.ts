@@ -1043,6 +1043,10 @@ export default class View {
     return childrenAdded;
   }
 
+  resetComponentRender(cid: number) {
+    this.rendered!.resetRender(cid);
+  }
+
   getHook(el) {
     return this.viewHooks[ViewHook.elementID(el)];
   }
