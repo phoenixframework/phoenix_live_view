@@ -3187,7 +3187,16 @@ defmodule Phoenix.Component do
   @doc """
   Generates a dynamically named HTML tag.
 
-  Raises an `ArgumentError` if the tag name is found to be unsafe HTML.
+  Raises an `ArgumentError` if the tag name is not a valid HTML tag name.
+  Tag names must start with an ASCII letter and must not contain whitespace,
+  control characters, or any of `"`, `'`, `<`, `>`, `&`, `/`, and `=`.
+
+  > #### Untrusted tag names {: .warning}
+  >
+  > This check prevents a tag name from injecting attributes or other tags.
+  > It does not restrict which element is rendered. For example, `script` is
+  > a valid tag name. If the tag name comes from user input, check it against
+  > a list of allowed tags first.
 
   [INSERT LVATTRDOCS]
 
@@ -3251,19 +3260,14 @@ defmodule Phoenix.Component do
           {name, Map.delete(rest, :name)}
       end
 
-    tag =
-      case Phoenix.HTML.html_escape(tag_name) do
-        {:safe, ^tag_name} ->
-          tag_name
-
-        {:safe, _escaped} ->
-          raise ArgumentError,
-                "expected dynamic_tag name to be safe HTML, got: #{inspect(tag_name)}"
-      end
+    if not valid_tag_name?(tag_name) do
+      raise ArgumentError,
+            "expected dynamic_tag name to be safe HTML, got: #{inspect(tag_name)}"
+    end
 
     assigns =
       assigns
-      |> assign(:tag, tag)
+      |> assign(:tag, tag_name)
       |> assign(:escaped_attrs, Phoenix.LiveView.HTMLEngine.attributes_escape(rest))
 
     if assigns.inner_block != [] do
@@ -3277,6 +3281,20 @@ defmodule Phoenix.Component do
       """
     end
   end
+
+  # HTML parsers end a tag name at whitespace, "/" or ">" and parse what follows
+  # as attributes, so escaping the name is not enough.
+  @invalid_tag_name_chars ~c"\"'<>&/= "
+
+  defp valid_tag_name?(<<c, rest::binary>>) when c in ?a..?z or c in ?A..?Z,
+    do: valid_tag_name_rest?(rest)
+
+  defp valid_tag_name?(_), do: false
+
+  defp valid_tag_name_rest?(<<c, rest::binary>>),
+    do: c > 0x1F and c != 0x7F and c not in @invalid_tag_name_chars and valid_tag_name_rest?(rest)
+
+  defp valid_tag_name_rest?(<<>>), do: true
 
   @doc """
   Builds a file input tag for a LiveView upload.
