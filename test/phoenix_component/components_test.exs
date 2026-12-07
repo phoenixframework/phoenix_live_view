@@ -215,6 +215,62 @@ defmodule Phoenix.LiveView.ComponentsTest do
       end
     end
 
+    test "raises on invalid tag names" do
+      for invalid <- [
+            "",
+            "img src=x onerror=alert(1) x",
+            "svg/onload=alert(1)",
+            "p class",
+            "p\tclass",
+            "p\nclass",
+            "p\fclass",
+            "p\rclass",
+            "p\n",
+            "p\0",
+            "p\x7F",
+            "p=",
+            "p/",
+            "p>",
+            "p<",
+            "p&",
+            "p\"",
+            "p'",
+            "/p",
+            "!--",
+            "?p",
+            "1p",
+            " p",
+            ~c"p",
+            ["p ", "class"],
+            {:safe, "p"},
+            :p,
+            nil
+          ] do
+        assigns = %{tag_name: invalid}
+
+        assert_raise ArgumentError, ~r/expected dynamic_tag name to be safe HTML/, fn ->
+          t2h(~H|<.dynamic_tag tag_name={@tag_name} />|)
+        end
+
+        assert_raise ArgumentError, ~r/expected dynamic_tag name to be safe HTML/, fn ->
+          t2h(~H|<.dynamic_tag tag_name={@tag_name}>content</.dynamic_tag>|)
+        end
+      end
+    end
+
+    test "supports custom element and namespaced tag names" do
+      for valid <- ["h1", "DIV", "my-element", "my-el_x", "my-el.x", "svg:rect", "emotion-😍"] do
+        assigns = %{tag_name: valid}
+
+        html =
+          Phoenix.LiveViewTest.rendered_to_string(
+            ~H|<.dynamic_tag tag_name={@tag_name}>content</.dynamic_tag>|
+          )
+
+        assert html == "<#{valid}>content</#{valid}>"
+      end
+    end
+
     test "escapes attribute values" do
       assigns = %{}
 
