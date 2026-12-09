@@ -20,7 +20,6 @@ describe("Rendered", () => {
       expect(simple.get()).toEqual({
         ...simpleDiffResult,
         [COMPONENTS]: {},
-        newRender: true,
       });
     });
 
@@ -146,8 +145,8 @@ describe("Rendered", () => {
       const diff2 = {
         [COMPONENTS]: {
           1: { [STATIC]: ["new"] },
-          2: { newRender: true, [STATIC]: -1 },
-          3: { newRender: true, [STATIC]: 1 },
+          2: { [STATIC]: -1 },
+          3: { [STATIC]: 1 },
         },
       };
       const rendered = new Rendered("123", diff1);
@@ -481,6 +480,130 @@ describe("Rendered", () => {
       expect(diff).toEqual({ 0: { 0: "two" } });
     });
   });
+
+  describe("acknowledge", () => {
+    const row = (text: string) => ({ 0: text, s: ["<p>", "</p>"], r: 1 });
+    const create = () =>
+      new Rendered("123", { 0: row("a"), 1: row("b"), s: ["", "", ""] });
+
+    test("only skips elements that are on the page", () => {
+      const rendered = create();
+      expect(rendered.toString().buffer).not.toContain("data-phx-skip");
+      rendered.discard();
+      expect(rendered.toString().buffer).not.toContain("data-phx-skip");
+      // the first element is locked
+      rendered.acknowledge(new Set(["m1-123"]));
+      expect(rendered.toString().buffer).toBe(
+        '<p data-phx-id="m1-123">a</p><p data-phx-id="m2-123" data-phx-skip></p>',
+      );
+      rendered.acknowledge(new Set());
+      rendered.revoke("m2-123");
+      rendered.mergeDiff({ 0: { 0: "c" } });
+      expect(rendered.toString().buffer).toBe(
+        '<p data-phx-id="m1-123">c</p><p data-phx-id="m2-123">b</p>',
+      );
+    });
+  });
+
+  describe("streams", () => {
+    const items = (...ids: string[]) =>
+      Object.fromEntries([
+        ...ids.map((id, i) => [i, { 0: id.split(" ")[0], 1: id }]),
+        ["kc", ids.length],
+      ]);
+    const insert = (id: string) => [id, -1, null, false];
+    const s = ['<li id="', '">', "</li>"];
+    const render = (...diffs: [any, any[]][]) => {
+      const [[k, stream], ...rest] = diffs;
+      const rendered = new Rendered("123", {
+        0: { k, stream, s },
+        s: ["", ""],
+      });
+      let result = rendered.toString();
+      rest.forEach(([k, stream]) => {
+        rendered.mergeDiff({ 0: { k, stream } });
+        result = rendered.toString();
+      });
+      const texts = result.buffer.match(/>[^<]+/g) || [];
+      return { rendered, texts: texts.map((text) => text.slice(1)) };
+    };
+
+    test("are rendered until they are acknowledged", () => {
+      const { rendered } = render([items("a"), ["ref", [insert("a")], []]]);
+      expect(rendered.toString().buffer).toBe('<li id="a">a</li>');
+      rendered.acknowledgeStream("ref");
+      expect(rendered.toString()).toEqual({ buffer: "", streams: new Set() });
+    });
+
+    test("are rendered one operation at a time", () => {
+      const { rendered } = render(
+        [items("a"), ["ref", [insert("a")], []]],
+        [items("b"), ["ref", [insert("b")], ["a"]]],
+      );
+      const [a, b] = ["a", "b"].map((id) => `<li id="${id}">${id}</li>`);
+      expect(rendered.toString().buffer).toBe(a);
+      expect(rendered.acknowledgeStream("ref")).toBe(true);
+      expect(rendered.toString().buffer).toBe(b);
+      expect(rendered.acknowledgeStream("ref")).toBe(false);
+      expect(rendered.toString().buffer).toBe("");
+    });
+
+    test("are merged if they insert different items", () => {
+      const { rendered, texts } = render(
+        [items("a", "b"), ["ref", [insert("b"), insert("a")], ["x"]]],
+        [items("c", "d"), ["ref", [insert("d"), insert("c")], []]],
+      );
+      expect(texts).toEqual(["a", "b", "c", "d"]);
+      expect([...rendered.toString().streams]).toEqual([
+        ["ref", ["d", "c", "b", "a"].map(insert), ["x"]],
+      ]);
+      expect(rendered.acknowledgeStream("ref")).toBe(false);
+    });
+
+    test("are merged if they update a single item", () => {
+      const { rendered, texts } = render(
+        [items("a", "b"), ["ref", [insert("b"), insert("a")], []]],
+        [items("a 2"), ["ref", [insert("a")], []]],
+        [items("a 3"), ["ref", [insert("a")], []]],
+      );
+      // an update keeps the position
+      expect(texts).toEqual(["a 3", "b"]);
+      expect([...rendered.toString().streams]).toEqual([
+        ["ref", [insert("b"), insert("a")], []],
+      ]);
+      expect(rendered.acknowledgeStream("ref")).toBe(false);
+    });
+
+    test("are not merged if a limit could remove an updated item", () => {
+      const { rendered, texts } = render(
+        [items("a"), ["ref", [insert("a")], []]],
+        [items("b"), ["ref", [["b", -1, -1, false]], []]],
+        [items("a 2"), ["ref", [insert("a")], []]],
+      );
+      expect(texts).toEqual(["a", "b"]);
+      expect(rendered.acknowledgeStream("ref")).toBe(true);
+      expect(rendered.toString().buffer).toContain("a 2");
+    });
+
+    test("skip previous operations on reset", () => {
+      const { rendered, texts } = render(
+        [items("a"), ["ref", [insert("a")], []]],
+        [items("b"), ["ref", [insert("b")], [], true]],
+      );
+      expect(texts).toEqual(["b"]);
+      expect(rendered.acknowledgeStream("ref")).toBe(false);
+    });
+
+    test("are forgotten if the server removes them", () => {
+      const { rendered } = render([items("a"), ["ref", [insert("a")], []]]);
+      rendered.mergeDiff({ 0: "" });
+      rendered.toString();
+      rendered.mergeDiff({
+        0: { k: items("b"), stream: ["ref", [insert("b")], []], s },
+      });
+      expect(rendered.toString().buffer).toBe('<li id="b">b</li>');
+    });
+  });
 });
 
 // The server emits this before a function component call when compiled with
@@ -575,7 +698,6 @@ const deepDiff2 = {
 const deepDiffResult = {
   "0": {
     "0": {
-      newRender: true,
       [KEYED]: {
         0: { 0: "user1058", 1: "2" },
         [KEYED_COUNT]: 1,
@@ -591,7 +713,6 @@ const deepDiffResult = {
       "  <table>\n    <thead>\n      <tr>\n        <th>Username</th>\n        <th></th>\n      </tr>\n    </thead>\n    <tbody>\n",
       "    </tbody>\n  </table>\n",
     ],
-    newRender: true,
     r: 1,
   },
   "1": {

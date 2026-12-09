@@ -38,6 +38,16 @@ export default class Rendered {
     this.viewId = viewId;
     this.rendered = {};
     this.magicId = 0;
+    // magic IDs of elements that are on the page with their latest content; only
+    // these can be skipped. Merging a change removes them, the patch adds them.
+    this.applied = new Set();
+    // magic IDs in the HTML since the last patch
+    this.emitted = new Set();
+    // stream operations that are not on the page yet, by stream ref; there is more than
+    // one if the stream is in a locked element
+    this.streams = new Map();
+    // number of elements and streams in the HTML that must not be skipped
+    this.required = 0;
     this.bufferClass = bufferClass;
     // The first merge is the join: everything is new, nothing is a change.
     this.initialMerge = true;
@@ -49,29 +59,17 @@ export default class Rendered {
     return this.viewId;
   }
 
-  toString(onlyCids) {
-    const { buffer: str, streams: streams } = this.recursiveToString(
-      this.rendered,
-      this.rendered[COMPONENTS],
-      onlyCids,
-      true,
-      {},
-      null,
-    );
-    return { buffer: str, streams: streams };
+  toString() {
+    const result = this.recursiveToString(this.rendered, {}, null);
+    // the server removed these streams before they were on the page
+    const refs = new Set([...result.streams].map(([ref]) => ref));
+    this.streams.forEach((_, ref) => refs.has(ref) || this.streams.delete(ref));
+    return result;
   }
 
   // cid identifies the subtree being rendered to the buffer: null for the root
   // tree, a component id otherwise.
-  recursiveToString(
-    rendered,
-    components = rendered[COMPONENTS],
-    onlyCids,
-    changeTracking,
-    rootAttrs,
-    cid,
-  ) {
-    onlyCids = onlyCids ? new Set(onlyCids) : null;
+  recursiveToString(rendered, rootAttrs, cid) {
     const bufferClass = this.bufferClass();
     // Only what the class installed right now kept for itself: a class
     // installed since the last merge has nothing of that diff to be handed.
@@ -80,13 +78,8 @@ export default class Rendered {
       mergedBy === bufferClass ? preMerge : undefined,
       cid,
     );
-    const output = {
-      buffer,
-      components: components,
-      onlyCids: onlyCids,
-      streams: new Set(),
-    };
-    this.toOutputBuffer(rendered, null, output, changeTracking, rootAttrs);
+    const output = { buffer, streams: new Set() };
+    this.toOutputBuffer(rendered, null, output, rootAttrs);
     return { buffer: buffer.toString(), streams: output.streams };
   }
 
@@ -105,12 +98,79 @@ export default class Rendered {
     return diff[COMPONENTS][cid];
   }
 
-  resetRender(cid) {
-    // we are racing a component destroy, it could not exist, so
-    // make sure that we don't try to set reset on undefined
+  /**
+   * Must be called after the HTML was applied to the page. Everything in `skipped` is
+   * rendered again the next time, because it is part of a locked element.
+   */
+  acknowledge(skipped) {
+    this.emitted.forEach((id) => {
+      if (!skipped.has(id)) this.applied.add(id);
+    });
+    this.emitted.clear();
+  }
+
+  allCIDs() {
+    return Object.keys(this.rendered[COMPONENTS]).map(Number);
+  }
+
+  // Whether we told the server that the component was removed.
+  isReported(cid) {
+    return !!this.rendered[COMPONENTS][cid]?.reported;
+  }
+
+  markReported(cid) {
+    // we are racing a component destroy, it could not exist
     if (this.rendered[COMPONENTS][cid]) {
-      this.rendered[COMPONENTS][cid].reset = true;
+      this.rendered[COMPONENTS][cid].reported = true;
     }
+  }
+
+  /** Returns whether there is another operation, which needs another patch. */
+  acknowledgeStream(ref) {
+    const [_applied, ...rest] = this.streams.get(ref) || [];
+    if (rest.length > 0) {
+      this.streams.set(ref, rest);
+    } else {
+      this.streams.delete(ref);
+    }
+    return rest.length > 0;
+  }
+
+  /** Must be called for HTML that is not applied to the page. */
+  discard() {
+    this.emitted.clear();
+  }
+
+  /** Must be called when an element is removed from the page. */
+  revoke(magicId) {
+    this.applied.delete(magicId);
+  }
+
+  /**
+   * All components in the tree and in pending stream items. The tree doesn't contain
+   * stream items that are on the page.
+   */
+  reachableCIDs() {
+    const cids = new Set();
+    const visit = (rendered) => {
+      if (typeof rendered === "number") {
+        if (cids.has(rendered)) return;
+        cids.add(rendered);
+        visit(this.rendered[COMPONENTS][rendered]);
+      } else if (isObject(rendered)) {
+        // dynamics have numeric keys
+        for (const key in rendered) {
+          if (key === KEYED || /^\d+$/.test(key)) visit(rendered[key]);
+        }
+      }
+    };
+    visit(this.rendered);
+    this.streams.forEach((operations) =>
+      operations.forEach(({ entries }) =>
+        entries.forEach(({ item }) => visit(item)),
+      ),
+    );
+    return cids;
   }
 
   mergeDiff(diff) {
@@ -141,6 +201,7 @@ export default class Rendered {
 
       for (const cid in newc) {
         oldc[cid] = newc[cid];
+        this.revoke(this.componentMagicID(cid));
       }
       diff[COMPONENTS] = newc;
     }
@@ -204,9 +265,7 @@ export default class Rendered {
         }
       }
     }
-    if (target[ROOT]) {
-      target.newRender = true;
-    }
+    this.revoke(target.magicId);
   }
 
   clone(diff) {
@@ -264,9 +323,8 @@ export default class Rendered {
   //
   // The `pruneMagicId` is passed to control pruning the magicId of the
   // target. We must always prune the magicId when we are sharing statics
-  // from another component. If not pruning, we replicate the logic from
-  // mutableMerge, where we set newRender to true if there is a root
-  // (effectively forcing the new version to be rendered instead of skipped)
+  // from another component. If not pruning, we revoke it like mutableMerge,
+  // to force the new version to be rendered instead of skipped.
   //
   cloneMerge(target, source, pruneMagicId) {
     let merged;
@@ -291,9 +349,9 @@ export default class Rendered {
       }
     }
     if (pruneMagicId) {
-      this.deleteInternalIds(merged);
-    } else if (target[ROOT]) {
-      merged.newRender = true;
+      delete merged.magicId;
+    } else {
+      this.revoke(target.magicId);
     }
     return merged;
   }
@@ -308,20 +366,11 @@ export default class Rendered {
         this.pruneInternalIds(rendered[key]);
       }
     }
-    this.deleteInternalIds(rendered);
-  }
-
-  deleteInternalIds(rendered) {
     delete rendered.magicId;
-    delete rendered.newRender;
   }
 
   componentToString(cid) {
-    const { buffer: str, streams } = this.recursiveCIDToString(
-      this.rendered[COMPONENTS],
-      cid,
-      null,
-    );
+    const { buffer: str, streams } = this.recursiveCIDToString(cid);
     const [strippedHTML, _before, _after] = modifyRoot(str, {});
     return { buffer: strippedHTML, streams: streams };
   }
@@ -353,17 +402,14 @@ export default class Rendered {
     return `m${this.magicId}-${this.parentViewId()}`;
   }
 
+  componentMagicID(cid) {
+    return `c${cid}-${this.parentViewId()}`;
+  }
+
   // Converts rendered tree to output buffer.
-  //
-  // changeTracking controls if we can apply the PHX_SKIP optimization.
-  toOutputBuffer(rendered, templates, output, changeTracking, rootAttrs = {}) {
+  toOutputBuffer(rendered, templates, output, rootAttrs = {}) {
     if (rendered[KEYED]) {
-      return this.comprehensionToBuffer(
-        rendered,
-        templates,
-        output,
-        changeTracking,
-      );
+      return this.comprehensionToBuffer(rendered, templates, output);
     }
 
     // Templates are a way of sharing statics between multiple rendered structs.
@@ -385,37 +431,29 @@ export default class Rendered {
       output.buffer.beginRoot();
     }
 
-    // this condition is called when first rendering an optimizable function component.
-    // LC have their magicId previously set
-    if (changeTracking && isRoot && !rendered.magicId) {
-      rendered.newRender = true;
+    if (isRoot && !rendered.magicId) {
       rendered.magicId = this.nextMagicID();
     }
 
-    this.dynamicsToBuffer(rendered, statics, templates, output, changeTracking);
+    const requiredBefore = this.required;
+    this.dynamicsToBuffer(rendered, statics, templates, output);
 
-    // Applies the root tag "skip" optimization if supported, which clears
-    // the root tag attributes and innerHTML, and only maintains the magicId.
-    // We can only skip when changeTracking is supported,
-    // and when the root element hasn't experienced an unrendered merge (newRender true).
+    // Applies the root tag "skip" optimization, which clears the root tag attributes
+    // and innerHTML, and only maintains the magicId. We can skip an element if it is on
+    // the page, and if it doesn't contain another element that must be rendered.
     if (isRoot) {
-      let skip = false;
-      let attrs;
-      // When a LC is re-added to the page, we need to re-render the entire LC tree,
-      // therefore changeTracking is false; however, we need to keep all the magicIds
-      // from any function component so the next time the LC is updated, we can apply
-      // the skip optimization
-      if (changeTracking || rendered.magicId) {
-        skip = changeTracking && !rendered.newRender;
-        attrs = { [PHX_MAGIC_ID]: rendered.magicId, ...rootAttrs };
-      } else {
-        attrs = rootAttrs;
-      }
+      const { magicId } = rendered;
+      const skip =
+        this.applied.has(magicId) && this.required === requiredBefore;
+      const attrs = { [PHX_MAGIC_ID]: magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
+      } else {
+        this.applied.delete(magicId);
+        this.emitted.add(magicId);
+        this.required++;
       }
       output.buffer.endRoot(attrs, skip);
-      rendered.newRender = false;
     }
   }
 
@@ -427,111 +465,118 @@ export default class Rendered {
   // ~4-6% of render on component-heavy trees and nothing on any other shape,
   // which is under 1% of a patch once the DOM work around it is counted — not
   // worth a capability flag a buffer can forget to set.
-  dynamicsToBuffer(node, statics, templates, output, changeTracking) {
+  dynamicsToBuffer(node, statics, templates, output) {
     const buffer = output.buffer;
     for (let i = 0; i < statics.length - 1; i++) {
       buffer.write(statics[i]);
       buffer.enter(node, i, statics);
-      this.dynamicToBuffer(node[i], templates, output, changeTracking);
+      this.dynamicToBuffer(node[i], templates, output);
       buffer.exit();
     }
     buffer.write(statics[statics.length - 1]);
   }
 
-  comprehensionToBuffer(rendered, templates, output, changeTracking) {
+  comprehensionToBuffer(rendered, templates, output) {
     const keyedTemplates = templates || rendered[TEMPLATES];
     const statics = this.templateStatic(rendered[STATIC], templates);
     rendered[STATIC] = statics;
     delete rendered[TEMPLATES];
 
-    // Entries are not bracketed by enter/exit, so they are opened explicitly
-    // for the buffer to descend into the right part of the diff.
-    for (let i = 0; i < rendered[KEYED][KEYED_COUNT]; i++) {
-      output.buffer.beginKeyedEntry(i);
-      this.dynamicsToBuffer(
-        rendered[KEYED][i],
+    let entries = Array.from(
+      { length: rendered[KEYED][KEYED_COUNT] },
+      (_, i) => ({
+        item: rendered[KEYED][i],
         statics,
-        keyedTemplates,
-        output,
-        changeTracking,
-      );
-      output.buffer.endKeyedEntry();
-    }
-    // we don't need to store the rendered tree for streams
+        templates: keyedTemplates,
+      }),
+    );
+
     if (rendered[STREAM]) {
       const stream = rendered[STREAM];
-      const [_ref, _inserts, deleteIds, reset] = stream;
-      if (rendered[KEYED][KEYED_COUNT] > 0 || deleteIds.length > 0 || reset) {
-        delete rendered[STREAM];
-        rendered[KEYED] = {
-          [KEYED_COUNT]: 0,
-        };
-        output.streams.add(stream);
+      const [ref, _inserts, deleteIds, reset] = stream;
+      rendered.streamRef = ref;
+      if (entries.length > 0 || deleteIds.length > 0 || reset) {
+        // a reset replaces everything before it
+        const operations = (!reset && this.streams.get(ref)) || [];
+        const last = operations[operations.length - 1];
+        if (!last || !this.mergeStream(last, stream, entries)) {
+          operations.push({ stream, entries });
+        }
+        this.streams.set(ref, operations);
+        // we don't need to store the rendered tree for streams
+        rendered[KEYED] = { [KEYED_COUNT]: 0 };
       }
+      delete rendered[STREAM];
     }
+    if (this.streams.has(rendered.streamRef)) {
+      const [next] = this.streams.get(rendered.streamRef);
+      output.streams.add(next.stream);
+      entries = next.entries;
+      this.required++;
+    }
+
+    // Entries are not bracketed by enter/exit, so they are opened explicitly
+    // for the buffer to descend into the right part of the diff.
+    entries.forEach(({ item, statics, templates }, i) => {
+      output.buffer.beginKeyedEntry(i);
+      this.dynamicsToBuffer(item, statics, templates, output);
+      output.buffer.endKeyedEntry();
+    });
   }
 
-  dynamicToBuffer(rendered, templates, output, changeTracking) {
+  // Adds a stream operation to the previous one, so both need only one patch. Returns false
+  // if they can't be merged. We only handle the two most common cases.
+  mergeStream(last, [_ref, inserts, deleteIds], entries) {
+    const [ref, lastInserts, ...rest] = last.stream;
+    // a patch deletes items before it inserts others
+    if (deleteIds.length > 0) return false;
+
+    // 1. all items are different
+    const lastIds = lastInserts.map(([id]) => id);
+    if (!inserts.some(([id]) => lastIds.includes(id))) {
+      // the latest insert is first, but the entries are in insert order
+      last.stream = [ref, [...inserts, ...lastInserts], ...rest];
+      last.entries = [...last.entries, ...entries];
+      return true;
+    }
+
+    // 2. a single item is updated again; it keeps its position
+    const [[id, _at, _limit, updateOnly]] = inserts;
+    const index = lastIds.indexOf(id);
+    const canReplace =
+      inserts.length === 1 &&
+      entries.length === 1 &&
+      // the template can filter items, then we don't know the entry of an insert
+      lastInserts.length === last.entries.length &&
+      // a limit could have removed the item
+      [...inserts, ...lastInserts].every(([, , limit]) => limit === null) &&
+      lastInserts[index][3] === updateOnly;
+    if (canReplace) last.entries[lastIds.length - 1 - index] = entries[0];
+    return canReplace;
+  }
+
+  dynamicToBuffer(rendered, templates, output) {
     if (typeof rendered === "number") {
-      const { buffer: str, streams } = this.recursiveCIDToString(
-        output.components,
-        rendered,
-        output.onlyCids,
-      );
+      const { buffer: str, streams } = this.recursiveCIDToString(rendered);
       output.buffer.write(str);
       for (const s of streams) {
         output.streams.add(s);
       }
     } else if (isObject(rendered)) {
-      this.toOutputBuffer(rendered, templates, output, changeTracking, {});
+      this.toOutputBuffer(rendered, templates, output);
     } else {
       output.buffer.write(rendered);
     }
   }
 
-  recursiveCIDToString(components, cid, onlyCids) {
+  recursiveCIDToString(cid) {
+    const components = this.rendered[COMPONENTS];
     if (components[cid]) {
       const component = components[cid];
-
       const attrs = { [PHX_COMPONENT]: cid, [PHX_VIEW_REF]: this.viewId };
-      const skip = onlyCids && !onlyCids.has(cid);
-      // Two optimization paths apply here:
-      //
-      //   1. The onlyCids optimization works by the server diff telling us only specific
-      //     cid's have changed. This allows us to skip rendering any component that hasn't changed,
-      //     which ultimately sets PHX_SKIP root attribute and avoids rendering the innerHTML.
-      //
-      //   2. The root PHX_SKIP optimization generalizes to all HEEx function components, and
-      //     works in the same PHX_SKIP attribute fashion as 1, but the newRender tracking is done
-      //     at the general diff merge level. If we merge a diff with new dynamics, we necessarily have
-      //     experienced a change which must be a newRender, and thus we can't skip the render.
-      //
-      // Both optimization flows apply here. newRender is set based on the onlyCids optimization, and
-      // we track a deterministic magicId based on the cid.
-      //
-      // changeTracking is about the entire tree
-      // newRender is about the current root in the tree
-      //
-      // By default changeTracking is enabled, but we special case the flow where the client is pruning
-      // cids and the server adds the component back. In such cases, we explicitly disable changeTracking
-      // with resetRender for this cid, then re-enable it after the recursive call to skip the optimization
-      // for the entire component tree.
-      component.newRender = !skip;
-      component.magicId = `c${cid}-${this.parentViewId()}`;
-      // enable change tracking as long as the component hasn't been reset
-      const changeTracking = !component.reset;
-      const { buffer: html, streams } = this.recursiveToString(
-        component,
-        components,
-        onlyCids,
-        changeTracking,
-        attrs,
-        cid,
-      );
-      // disable reset after we've rendered
-      delete component.reset;
-
-      return { buffer: html, streams: streams };
+      component.magicId = this.componentMagicID(cid);
+      delete component.reported;
+      return this.recursiveToString(component, attrs, cid);
     } else {
       logError(
         "render.missing-component",
