@@ -5998,7 +5998,7 @@ var LiveSocket = class {
   }
   // public
   version() {
-    return "1.1.34";
+    return "1.1.35";
   }
   isProfileEnabled() {
     return this.sessionStorage.getItem(PHX_LV_PROFILE) === "true";

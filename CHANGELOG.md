@@ -267,6 +267,12 @@ When `:debug_heex_annotations` is enabled, LiveView will now annotate the beginn
 
 To enable this, a new callback called `annotate_slot/4` was added. Custom implementations of `Phoenix.LiveView.TagEngine` must implement it accordingly.
 
+## v1.1.35 (2026-12-09)
+
+### Security fixes
+
+* [CVE-2026-144442](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-j3px-pm98-mpw3): Fix improper validation of tag names in `Phoenix.Component.dynamic_tag/1`
+
 ## v1.1.34 (2026-11-20)
 
 ### Security fixes
