@@ -115,6 +115,12 @@ by setting `phx-ignore-missing-id` or disable it globally with the `:missing_for
 
 See the module documentation or `Phoenix.LiveViewTest` for more information.
 
+## v1.2.16 (2026-12-09)
+
+### Security fixes
+
+* [CVE-2026-144442](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-j3px-pm98-mpw3): Fix improper validation of tag names in `Phoenix.Component.dynamic_tag/1`
+
 ## v1.2.15 (2026-11-21)
 
 This release contains the same code as 1.2.14, but it fixes the generated client type declarations missing in the previous version.
