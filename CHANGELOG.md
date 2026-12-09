@@ -112,6 +112,12 @@ generated user module:
          if valid_password?(changeset.data, password) do
     ```
 
+## 1.0.21 (2026-12-09)
+
+### Security fixes
+
+* [CVE-2026-144442](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-j3px-pm98-mpw3): Fix improper validation of tag names in `Phoenix.Component.dynamic_tag/1`
+
 ## 1.0.20 (2026-11-20)
 
 ### Security fixes
