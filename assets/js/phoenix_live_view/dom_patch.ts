@@ -26,6 +26,9 @@ import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
 
+// The temporary parent of parked nodes must never match an incoming HTML element.
+const hiddenKey = Symbol("hidden");
+
 type Stream = Set<any>;
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
@@ -140,6 +143,9 @@ export default class DOMPatch {
     const phxViewportBottom = liveSocket.binding(PHX_VIEWPORT_BOTTOM);
     const phxTriggerExternal = liveSocket.binding(PHX_TRIGGER_ACTION);
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
+    const parkedInputs = view.hidden.hasChildNodes()
+      ? new Set(DOM.all(view.hidden, "input:not([value])"))
+      : null;
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
@@ -161,6 +167,7 @@ export default class DOMPatch {
           targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
+          if (node === view.hidden) return hiddenKey;
           if (!(node instanceof Element)) return null;
           if (DOM.isPhxDestroyed(node)) {
             return null;
@@ -464,6 +471,16 @@ export default class DOMPatch {
               );
             }
 
+            // Restoring a parked text input can require a full render. An input
+            // without a server value still carries the user's live value.
+            if (
+              parkedInputs?.has(fromEl) &&
+              DOM.isTextualInput(fromEl) &&
+              fromEl.type === toEl.type &&
+              !toEl.hasAttribute("value")
+            ) {
+              toEl.value = fromEl.value;
+            }
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
             this.trackBeforeUpdated(fromEl, toEl);
@@ -485,8 +502,7 @@ export default class DOMPatch {
       });
       if (view.hidden.hasChildNodes()) {
         // Include previously hidden nodes in morphdom's keyed lookup so a move
-        // back onto the page reuses the original. cleanHidden detaches the
-        // holder again once the morph has taken the nodes it needs.
+        // back onto the page reuses the original.
         targetContainer.appendChild(view.hidden);
       }
       this.removeStreamItems();
@@ -509,7 +525,7 @@ export default class DOMPatch {
       }
 
       morph(targetContainer, html);
-      this.cleanHidden();
+      view.hidden.remove();
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -520,6 +536,10 @@ export default class DOMPatch {
         copy.forEach((callback) => callback());
         teleportCount++;
       }
+
+      // Each portal has its own morph and can reclaim parked nodes or skip a
+      // locked destination. Discard leftovers only after all of them have run.
+      this.cleanHidden();
 
       // check for any teleported elements that are not in the view any more
       // and remove them
@@ -808,7 +828,17 @@ export default class DOMPatch {
     this.view.markSkipped(fromEl);
     // The surrounding template renders the locked element's attributes. Keep
     // that root eligible for rendering too, even if the element has no magic ID.
-    const outer = toEl.parentElement?.closest(`[${PHX_MAGIC_ID}]`);
+    let outer = toEl.parentElement?.closest(`[${PHX_MAGIC_ID}]`);
+    // Portal contents are morphed separately from their template. Follow the
+    // source back to the rendered root that must emit this subtree on release.
+    let origin: Element | null = fromEl;
+    while (!outer && origin) {
+      const src = origin
+        .closest(`[${PHX_TELEPORTED_SRC}]`)
+        ?.getAttribute(PHX_TELEPORTED_SRC);
+      origin = src ? document.getElementById(src) : null;
+      outer = origin?.closest(`[${PHX_MAGIC_ID}]`);
+    }
     if (outer) this.skippedIDs.add(outer.getAttribute(PHX_MAGIC_ID)!);
     const visit = (root: Element | DocumentFragment) => {
       const els = DOM.all(root, `[id], [${PHX_MAGIC_ID}], template`);
@@ -845,7 +875,6 @@ export default class DOMPatch {
 
   // Removes hidden elements that are not part of a locked element any more.
   private cleanHidden() {
-    this.view.hidden.remove();
     // a component patch doesn't know the content of other locked elements
     if (this.targetCID !== null) return;
     Array.from(this.view.hidden.children).forEach((el) => {
@@ -932,7 +961,13 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    morph(portalTarget, toTeleport.cloneNode(true), true);
+    const hidden = this.view.hidden;
+    if (hidden.hasChildNodes()) portalTarget.appendChild(hidden);
+    try {
+      morph(portalTarget, toTeleport.cloneNode(true), true);
+    } finally {
+      hidden.remove();
+    }
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
     // store a reference to the teleported element in the view

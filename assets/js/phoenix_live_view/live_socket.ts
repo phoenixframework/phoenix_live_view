@@ -1088,6 +1088,22 @@ export default class LiveSocket {
   }
 
   /** @internal */
+  elementsWithRef(src: string): Element[] {
+    const selector = `[${PHX_REF_SRC}="${CSS.escape(src)}"]`;
+    const elements = DOM.all(document, selector);
+    // An explicit loading selector can lock an element in another view. If
+    // that view parked the element, it still carries the issuing view's ref.
+    const visit = (view: View) => {
+      if (!view.hidden.isConnected && view.hidden.hasChildNodes()) {
+        DOM.all(view.hidden, selector, (el) => elements.push(el));
+      }
+      view.eachChild(visit);
+    };
+    Object.values(this.roots).forEach(visit);
+    return elements;
+  }
+
+  /** @internal */
   getRootById(id) {
     return this.roots[id];
   }

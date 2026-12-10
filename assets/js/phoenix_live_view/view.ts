@@ -534,7 +534,7 @@ export default class View {
   }
 
   dropPendingRefs() {
-    DOM.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
+    this.liveSocket.elementsWithRef(this.refSrc()).forEach((el) => {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
@@ -1682,12 +1682,11 @@ export default class View {
       update();
       return;
     } // exit if external form triggered
-    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
     const events: Array<() => void> = [];
     const views = new Set<View>();
 
-    DOM.all(document, selector)
-      .concat(DOM.all(this.hidden, selector))
+    this.liveSocket
+      .elementsWithRef(this.refSrc())
       .filter((el) => !onlyEls || onlyEls.some((only) => only.contains(el)))
       .forEach((el) => {
         events.push(...new ElementRef(el).maybeUndo(ref, phxEvent));

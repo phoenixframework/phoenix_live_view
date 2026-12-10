@@ -250,6 +250,67 @@ describe("locked elements", () => {
     expect(find("#target > #content")).toBe(content);
   });
 
+  test.each([undefined, "server", ""])(
+    "restore a parked input inside a portal with incoming value %p",
+    (value) => {
+      start("");
+      const target = document.createElement("aside");
+      target.id = "target";
+      document.body.append(target);
+      const portal = (children: string) =>
+        `<template id="portal" data-phx-portal="#target"><section id="content">${children}</section></template>`;
+      patch(portal('<div id="dst"></div><input id="item" phx-hook="Hook">'));
+      const original = find<HTMLInputElement>("#item");
+      original.value = "typed";
+      const itemRef = lock("#item");
+      const dstRef = lock("#dst");
+      const unlocked = jest.fn();
+      original.addEventListener(`phx:undo-lock:${itemRef}`, unlocked);
+      const valueAttr = value === undefined ? "" : ` value="${value}"`;
+      const destination = `<div id="dst"><input id="item" phx-hook="Hook"${valueAttr}></div>`;
+      patch(portal(destination));
+      expect(find("#item")).toBeNull();
+      ack(itemRef);
+      expect(unlocked).toHaveBeenCalledTimes(1);
+      expect(find("#item")).toBeNull();
+      view.undoRefs(dstRef, "event", null, () =>
+        patch(portal(destination + "<div>footer</div>")),
+      );
+      expect(find("#dst + div")?.textContent).toBe("footer");
+      expect(find("#target #dst > #item")).toBe(original);
+      expect(original.value).toBe(value ?? "typed");
+      expect(calls.filter((call) => call === "mounted item")).toHaveLength(1);
+      expect(calls).not.toContain("destroyed item");
+    },
+  );
+
+  test("retain parked portal nodes across an unrelated update", () => {
+    start("");
+    const target = document.createElement("aside");
+    target.id = "target";
+    document.body.append(target);
+    const input = '<input id="item">';
+    update({
+      0: {
+        r: 1,
+        s: [
+          '<div><template id="portal" data-phx-portal="#target"><section id="content">',
+          "</section></template></div>",
+        ],
+        0: '<div id="dst"></div>' + input,
+      },
+      1: "before",
+      s: ["", "<p>", "</p>"],
+    });
+    const item = find<HTMLInputElement>("#item");
+    const ref = lock("#dst");
+    update({ 0: { 0: '<div id="dst">' + input + "</div>" } });
+    expect(find("#item")).toBeNull();
+    update({ 1: "after" });
+    ack(ref);
+    expect(find("#target #dst > #item")).toBe(item);
+  });
+
   test("don't freeze nested LiveViews", () => {
     const child =
       '<div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>';
@@ -273,6 +334,64 @@ describe("locked elements", () => {
     ack(ref);
     expect(find("#lock").textContent).toBe("child 21");
   });
+
+  test.each(["full", "partial"])(
+    "%s release finds an explicit parent lock parked by a child LiveView",
+    (release) => {
+      start(
+        '<button id="submit"></button><div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>',
+      );
+      const child: any = socket.getViewByEl(find("#child"));
+      stubChannel(child);
+      child.onJoin({
+        rendered: {
+          0: '<div id="dst"></div><b id="item">old</b><i>old</i>',
+          s: ["", ""],
+        },
+        liveview_version: socket.version(),
+      });
+      child.isConnected = () => true;
+      const item = find("#item");
+      const [parentRef] = view.putRef(
+        [{ el: find("#submit"), lock: true, loading: true }],
+        "event",
+        "click",
+        { loading: "#item" },
+      );
+      const unlocked = jest.fn();
+      item.addEventListener(`phx:undo-lock:${parentRef}`, unlocked);
+      child.update(
+        { 0: '<div id="dst"></div><b id="item">new</b><i>new</i>' },
+        [],
+      );
+      expect(item.textContent).toBe("old");
+      expect(find("#child i").textContent).toBe("new");
+
+      const [childRef] = child.putRef(
+        [{ el: find("#dst"), lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      child.update(
+        { 0: '<div id="dst"><b id="item">new</b></div><i>new</i>' },
+        [],
+      );
+      expect(find("#item")).toBeNull();
+      if (release === "partial") {
+        view.undoRefs(parentRef, "event", [item]);
+        expect(find("#submit").hasAttribute("data-phx-ref-lock")).toBe(true);
+      } else {
+        ack(parentRef);
+      }
+      expect(unlocked).toHaveBeenCalledTimes(1);
+      expect(item.hasAttribute("data-phx-ref-lock")).toBe(false);
+      expect(item.hasAttribute("data-phx-ref-loading")).toBe(false);
+      expect(find("#dst").hasAttribute("data-phx-ref-lock")).toBe(true);
+      child.undoRefs(childRef, "event");
+      expect(find("#dst > #item")).toBe(item);
+      expect(item.textContent).toBe("new");
+    },
+  );
 
   test("move an element out of a lock immediately", () => {
     start('<div id="lock"><p>0</p><b id="b">0</b></div><div id="out"></div>');

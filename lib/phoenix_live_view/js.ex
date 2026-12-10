@@ -357,7 +357,10 @@ defmodule Phoenix.LiveView.JS do
     * `:loading` - A selector to apply the phx loading classes to,
       such as `phx-click-loading` in case the event was triggered by
       `phx-click`. The element will be locked from server updates
-      until the push is acknowledged by the server.
+      until the push is acknowledged by the server. A nested LiveView
+      continues to receive updates while its parent container is locked.
+      To lock an element inside the nested LiveView, include that element
+      in the selector.
     * `:page_loading` - Boolean to trigger the phx:page-loading-start and
       phx:page-loading-stop events for this push. Defaults to `false`.
     * `:value` - A map of values to send to the server. These values will be
