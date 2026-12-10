@@ -38,16 +38,20 @@ export default class Rendered {
     this.viewId = viewId;
     this.rendered = {};
     this.magicId = 0;
-    // magic IDs of elements that are on the page with their latest content; only
-    // these can be skipped. Merging a change removes them, the patch adds them.
+    // A render can reach a locked subtree even though the DOM patch will leave
+    // it alone. Only magic IDs confirmed by a patch are eligible for data-phx-skip.
+    // Merging a change or removing its DOM node revokes that confirmation.
     this.applied = new Set();
-    // magic IDs in the HTML since the last patch
+    // Roots emitted in full by this render. After the patch, acknowledge() adds
+    // the ones that reached the DOM to applied. A discarded render confirms none.
     this.emitted = new Set();
     // stream operations that are not on the page yet, by stream ref; there is more than
     // one if the stream is in a locked element
     this.streams = new Map();
-    // number of elements and streams in the HTML that must not be skipped
-    this.required = 0;
+    // Running count of roots emitted in full and pending stream operations emitted.
+    // Each ancestor compares two readings taken during its own render, so the
+    // counter can keep increasing across siblings, components and later renders.
+    this.requiredRenderCount = 0;
     this.bufferClass = bufferClass;
     // The first merge is the join: everything is new, nothing is a change.
     this.initialMerge = true;
@@ -61,7 +65,8 @@ export default class Rendered {
 
   toString() {
     const result = this.recursiveToString(this.rendered, {}, null);
-    // the server removed these streams before they were on the page
+    // A full traversal visits every reachable stream, even under a skippable
+    // root. A queued ref absent here belongs to a stream the server removed.
     const refs = new Set([...result.streams].map(([ref]) => ref));
     this.streams.forEach((_, ref) => refs.has(ref) || this.streams.delete(ref));
     return result;
@@ -435,23 +440,24 @@ export default class Rendered {
       rendered.magicId = this.nextMagicID();
     }
 
-    const requiredBefore = this.required;
+    const requiredBefore = this.requiredRenderCount;
     this.dynamicsToBuffer(rendered, statics, templates, output);
 
-    // Applies the root tag "skip" optimization, which clears the root tag attributes
-    // and innerHTML, and only maintains the magicId. We can skip an element if it is on
-    // the page, and if it doesn't contain another element that must be rendered.
+    // For example, an unchanged component can contain a stream with a queued
+    // insert. Rendering that stream increments the counter. Replacing the
+    // component with an empty skip tag here would throw away the inserted row.
     if (isRoot) {
       const { magicId } = rendered;
       const skip =
-        this.applied.has(magicId) && this.required === requiredBefore;
+        this.applied.has(magicId) &&
+        this.requiredRenderCount === requiredBefore;
       const attrs = { [PHX_MAGIC_ID]: magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
       } else {
         this.applied.delete(magicId);
         this.emitted.add(magicId);
-        this.required++;
+        this.requiredRenderCount++;
       }
       output.buffer.endRoot(attrs, skip);
     }
@@ -503,16 +509,20 @@ export default class Rendered {
           operations.push({ stream, entries });
         }
         this.streams.set(ref, operations);
-        // we don't need to store the rendered tree for streams
+        // A stream diff supplies rows for this operation. The DOM holds the
+        // earlier rows. Keep this operation's entries and templates in the
+        // queue so the next diff can replace the comprehension's entries.
         rendered[KEYED] = { [KEYED_COUNT]: 0 };
       }
       delete rendered[STREAM];
     }
     if (this.streams.has(rendered.streamRef)) {
+      // Emit only the head. DOMPatch acknowledges it once applied. A lock
+      // leaves it at the head so a later render can emit the same operation.
       const [next] = this.streams.get(rendered.streamRef);
       output.streams.add(next.stream);
       entries = next.entries;
-      this.required++;
+      this.requiredRenderCount++;
     }
 
     // Entries are not bracketed by enter/exit, so they are opened explicitly

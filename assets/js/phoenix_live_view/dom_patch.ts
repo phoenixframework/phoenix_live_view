@@ -484,7 +484,9 @@ export default class DOMPatch {
         });
       });
       if (view.hidden.hasChildNodes()) {
-        // morphdom only finds elements in the tree
+        // Include previously hidden nodes in morphdom's keyed lookup so a move
+        // back onto the page reuses the original. cleanHidden detaches the
+        // holder again once the morph has taken the nodes it needs.
         targetContainer.appendChild(view.hidden);
       }
       this.removeStreamItems();
@@ -804,7 +806,8 @@ export default class DOMPatch {
   // The server has new content for a locked element. It is rendered again after the ack.
   private skipLocked(fromEl: Element, toEl: Element) {
     this.view.markSkipped(fromEl);
-    // the template around the element contains its attributes
+    // The surrounding template renders the locked element's attributes. Keep
+    // that root eligible for rendering too, even if the element has no magic ID.
     const outer = toEl.parentElement?.closest(`[${PHX_MAGIC_ID}]`);
     if (outer) this.skippedIDs.add(outer.getAttribute(PHX_MAGIC_ID)!);
     const visit = (root: Element | DocumentFragment) => {
@@ -817,6 +820,8 @@ export default class DOMPatch {
         if (el instanceof HTMLTemplateElement) visit(el.content);
       });
     };
+    // Walk the incoming subtree. It includes IDs whose existing DOM nodes
+    // still live elsewhere on the page and must be kept if the morph removes them.
     visit(toEl);
   }
 

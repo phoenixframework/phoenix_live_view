@@ -107,11 +107,14 @@ export default class View {
   private parent: View | null;
   private ref: number;
   private lastAckRef: number | null;
-  // elements that the server moved into a locked element
+  // A move into a locked subtree removes the node from its old position
+  // immediately. Keep the original here so a later patch can reuse its hook,
+  // input state and any lock of its own.
   readonly hidden = document.createElement("div");
   // whether there are updates for locked elements that are not on the page
   private hasSkipped = false;
-  // whether one of these elements was unlocked
+  // Set on release when a lock had skipped content, or after a patch consumes
+  // a stream operation and there is another operation ready for the same ref.
   private needsPatch = false;
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
@@ -1035,6 +1038,9 @@ export default class View {
     } else if (!isEmpty(diff)) {
       patchAll();
     }
+    // An empty reply can still release skipped content. Each full patch clears
+    // needsPatch. To request another stream pass it must consume a queue head;
+    // encountering a still-locked subtree only sets hasSkipped.
     while (this.needsPatch) patchAll();
     if (needsPatch || this.hasSkipped) {
       // the server can remove components before they are on the page
@@ -1663,7 +1669,9 @@ export default class View {
     });
   }
 
-  // The update contains the reply, so updates that were skipped before are applied with it.
+  // Clear the locks first so the reply diff and previously skipped content
+  // reach the page together. An affected view may have no reply diff of its
+  // own. Give it a patch before notifying listeners that the lock is gone.
   undoRefs(
     ref,
     phxEvent,
@@ -2201,7 +2209,10 @@ export default class View {
           // necessary data attributes are set in the real DOM
           ElementRef.onUnlock(inputEl, () => {
             const form = inputEl.form;
-            if (form && LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
+            if (
+              form &&
+              LiveUploader.filesAwaitingPreflight(inputEl).length > 0
+            ) {
               const [ref, _els] = refGenerator();
               this.undoRefs(ref, phxEvent, [form]);
               this.uploadFiles(
