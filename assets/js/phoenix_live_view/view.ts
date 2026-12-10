@@ -2200,16 +2200,17 @@ export default class View {
           // we can only start uploads when the tree is unlocked and the
           // necessary data attributes are set in the real DOM
           ElementRef.onUnlock(inputEl, () => {
-            if (LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
+            const form = inputEl.form;
+            if (form && LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
               const [ref, _els] = refGenerator();
-              this.undoRefs(ref, phxEvent, [inputEl.form]);
+              this.undoRefs(ref, phxEvent, [form]);
               this.uploadFiles(
-                inputEl.form,
+                form,
                 phxEvent,
                 targetCtx,
                 (_uploads) => {
                   callback && callback(result.resp);
-                  this.triggerAwaitingSubmit(inputEl.form);
+                  this.triggerAwaitingSubmit(form);
                   this.undoRefs(ref, phxEvent);
                 },
                 // the change event itself was delivered, so there is no

@@ -43,7 +43,7 @@ export default class DOMPatch {
   private liveSocket: LiveSocket;
   private container: Element;
   private rootID: string;
-  private html: string;
+  private html: string | Node;
   private streams: Stream;
   private streamInserts: Record<string, any>;
   private streamComponentRestore: Record<string, any>;
@@ -65,7 +65,7 @@ export default class DOMPatch {
   constructor(
     view: View,
     container: Element,
-    html: string,
+    html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
   ) {
