@@ -5,9 +5,13 @@ defmodule Phoenix.LiveView.NestedTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
+  alias Phoenix.ChannelTest
   alias Phoenix.LiveView
-  alias Phoenix.LiveViewTest.TreeDOM
+  alias Phoenix.LiveView.{Channel, Session, Socket, Static}
+  alias Phoenix.LiveViewTest.{DOM, TreeDOM}
   alias Phoenix.LiveViewTest.Support.{Endpoint, ClockLive, ClockControlsLive, LiveInComponent}
+
+  require ChannelTest
 
   @endpoint Endpoint
 
@@ -341,6 +345,98 @@ defmodule Phoenix.LiveView.NestedTest do
       refute_receive {:DOWN, _ref, :process, ^child_pid, {:shutdown, :parent_exited}}
       # client proxy transport
       assert_receive {:DOWN, _ref, :process, ^child_pid, {:shutdown, :closed}}
+    end
+
+    test "sticky is taken from the session token", %{conn: conn} do
+      # the test client never sends the sticky join param
+      for {path, child_sticky?} <- [{"/clock?sticky=true", true}, {"/clock", false}] do
+        {:ok, clock_view, _html} = live(conn, path)
+        child = find_live_child(clock_view, "NY-controls")
+        test_pid = self()
+
+        for pid <- [clock_view.pid, child.pid] do
+          send(
+            pid,
+            {:run,
+             fn socket ->
+               send(test_pid, {:sticky?, pid, socket.sticky?})
+               {:noreply, socket}
+             end}
+          )
+        end
+
+        root_pid = clock_view.pid
+        child_pid = child.pid
+        assert_receive {:sticky?, ^root_pid, false}
+        assert_receive {:sticky?, ^child_pid, ^child_sticky?}
+      end
+    end
+
+    test "a LiveView joined with the sticky param still shuts down on navigation", %{
+      conn: conn
+    } do
+      html = conn |> get("/clock") |> html_response(200)
+      {_document, tree} = DOM.parse_document(html)
+      [{id, session_token, static_token}, _child] = TreeDOM.find_live_views(tree)
+
+      {:ok, socket} = ChannelTest.connect(Socket, %{}, connect_info: %{session: %{}})
+
+      sup =
+        case socket do
+          %Phoenix.Socket{private: %{phoenix_test_supervisor: sup}} -> sup
+          %Phoenix.Socket{transport: {ChannelTest, sup}} -> sup
+        end
+
+      message = %Phoenix.Socket.Message{
+        event: "phx_join",
+        topic: "lv:#{id}",
+        ref: System.unique_integer([:positive]),
+        payload: %{
+          "session" => session_token,
+          "static" => static_token,
+          "url" => "http://www.example.com/clock",
+          "params" => %{"_mounts" => 0},
+          "sticky" => true
+        }
+      }
+
+      # ChannelTest.join/4 can't be used for successful LiveView joins, as it
+      # asks the channel for its socket afterwards, so we join the server directly
+      starter = fn _, _, spec -> Supervisor.start_child(sup, %{spec | id: make_ref()}) end
+      {:ok, _reply, pid} = Phoenix.Channel.Server.join(socket, Channel, message, starter: starter)
+      ref = Process.monitor(pid)
+
+      send(pid, {:run, fn socket -> {:noreply, LiveView.push_navigate(socket, to: "/clock")} end})
+
+      assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:live_redirect, _}}}
+    end
+
+    # TODO: Remove in 1.3 together with the fallback in Session.
+    test "tokens without the sticky flag fall back to the token shape" do
+      root = %{live_session_name: nil, parent_pid: nil}
+      sticky_child = %{parent_pid: nil}
+      nested_child = %{parent_pid: self()}
+
+      for {token_fields, sticky?} <- [{root, false}, {sticky_child, true}, {nested_child, false}] do
+        token =
+          Static.sign_token(
+            @endpoint,
+            Map.merge(
+              %{
+                id: "phx-legacy",
+                view: ClockControlsLive,
+                root_view: ClockControlsLive,
+                router: nil,
+                root_pid: nil,
+                session: %{}
+              },
+              token_fields
+            )
+          )
+
+        assert {:ok, %Session{sticky?: ^sticky?}} =
+                 Session.verify_session(@endpoint, "lv:phx-legacy", token, nil)
+      end
     end
   end
 end

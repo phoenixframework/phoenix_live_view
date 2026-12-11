@@ -197,7 +197,7 @@ defmodule Phoenix.LiveView.Static do
       ) do
     config = load_live!(view, :view)
     container = container(config, opts)
-    sticky? = Keyword.get(opts, :sticky, false)
+    sticky? = !!Keyword.get(opts, :sticky, false)
 
     child_id =
       opts[:id] ||
@@ -371,6 +371,7 @@ defmodule Phoenix.LiveView.Static do
       root_view: view,
       router: router,
       route_required?: not is_nil(router),
+      sticky?: false,
       live_session_name: live_session_name,
       parent_pid: nil,
       root_pid: nil,
@@ -386,6 +387,7 @@ defmodule Phoenix.LiveView.Static do
       root_view: if(sticky?, do: view, else: parent.private.root_view),
       router: parent.router,
       route_required?: false,
+      sticky?: sticky?,
       parent_pid: if(sticky?, do: nil, else: self()),
       root_pid: if(sticky?, do: nil, else: parent.root_pid),
       session: session
