@@ -64,6 +64,8 @@ export default class DOMPatch {
   private deferredIDs = new Set<string>();
   // stream operations that delete items in a locked element
   private deferredStreams: any[] = [];
+  // IDs of the stream items that this patch already added or updated
+  private handledInserts = new Set<string>();
 
   constructor(
     view: View,
@@ -598,7 +600,9 @@ export default class DOMPatch {
     );
     DOM.dispatchEvent(document, "phx:update");
     added.forEach((el) => this.trackAfterAdded(el));
-    updates.forEach((el) => this.trackAfterUpdated(el));
+    // A stream limit can remove an element after the patch updated it. Such an element is
+    // discarded, so it gets no callback.
+    updates.forEach((el) => el.isConnected && this.trackAfterUpdated(el));
 
     this.transitionPendingRemoves();
 
@@ -677,9 +681,14 @@ export default class DOMPatch {
       return;
     }
 
-    // we need to store the node if it is actually re-added in the same patch
-    // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
-    if (this.streamInserts[child.id]) {
+    if (this.handledInserts.has(child.id)) {
+      // The patch already added or updated the item, and a limit removes it again. It is
+      // not added again, so it is discarded. It can be new, so we don't execute phx-remove.
+      child.remove();
+      this.onNodeDiscarded(child);
+    } else if (this.streamInserts[child.id]) {
+      // we need to store the node if it is actually re-added in the same patch
+      // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
       this.streamComponentRestore[child.id] = child;
       child.remove();
     } else {
@@ -707,6 +716,7 @@ export default class DOMPatch {
     if (streamAt === undefined) {
       return;
     }
+    this.handledInserts.add(el.id);
 
     // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
     this.setStreamRef(el, ref);

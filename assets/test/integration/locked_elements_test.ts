@@ -604,6 +604,68 @@ describe("locked elements", () => {
       expect(items()).toBe("c:1 d:1");
     });
 
+    describe("an item that is updated and then removed by a limit", () => {
+      const startHooks = () => {
+        start("");
+        update({
+          0: {
+            ...stream([
+              ["a", "0"],
+              ["b", "0"],
+            ]),
+            s: ['<li id="', '" phx-hook="Hook">', "</li>"],
+          },
+          s: [
+            '<div id="lock"><ul id="items" phx-update="stream">',
+            "</ul></div>",
+          ],
+        });
+        calls = [];
+      };
+      const destroyed = ["beforeUpdate b", "mounted c", "destroyed b"];
+
+      test("is destroyed", () => {
+        startHooks();
+        update({
+          0: stream([
+            ["b", "1"],
+            ["c", "1", 0, 2],
+          ]),
+        });
+        expect(items()).toBe("c:1 a:0");
+        expect(calls).toEqual(destroyed);
+      });
+
+      test("gets no callbacks if it is new", () => {
+        startHooks();
+        update({
+          0: stream([
+            ["c", "1", 0, 2],
+            ["d", "1", 0, 2],
+            ["e", "1", 0, 2],
+          ]),
+        });
+        expect(items()).toBe("e:1 d:1");
+        expect(calls.sort()).toEqual([
+          "destroyed a",
+          "destroyed b",
+          "mounted d",
+          "mounted e",
+        ]);
+      });
+
+      test("is destroyed if the ack shows both operations", () => {
+        startHooks();
+        const ref = lock("#lock");
+        update({ 0: stream([["b", "1"]]) });
+        update({ 0: stream([["c", "1", 0, 2]]) });
+        expect(calls).toEqual([]);
+        ack(ref);
+        expect(items()).toBe("c:1 a:0");
+        expect(calls).toEqual(destroyed);
+      });
+    });
+
     test("update a list immediately if it moves out of the lock", () => {
       start("");
       const list = (inserts: Insert[], deletes: string[] = []) => ({
