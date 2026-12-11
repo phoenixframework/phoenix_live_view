@@ -87,7 +87,9 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       |> to_algebra(context)
       |> maybe_force_unfit()
 
-    Enum.reduce(tail, {head, type, doc}, fn next_node, {prev_node, prev_type, prev_doc} ->
+    acc = {head, type, doc, length(tail)}
+
+    Enum.reduce(tail, acc, fn next_node, {prev_node, prev_type, prev_doc, remaining} ->
       {next_type, next_doc} =
         next_node
         |> to_algebra(context)
@@ -107,7 +109,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
               if next_doc == empty() do
                 ""
               else
-                inline_break(prev_node, next_node)
+                inline_break(prev_node, next_node, remaining == 1)
               end
 
             concat([prev_doc, on_break, next_doc])
@@ -158,13 +160,13 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
             end
         end
 
-      {next_node, next_type, doc}
+      {next_node, next_type, doc, remaining - 1}
     end)
     |> elem(2)
     |> group()
   end
 
-  defp inline_break(prev_node, next_node) do
+  defp inline_break(prev_node, next_node, last?) do
     cond do
       # We do not insert breaks when preserving.
       # We may insert spaces though if both sides are text.
@@ -179,6 +181,10 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       # Preserved text already includes its leading whitespace.
       text_preserve?(next_node) and text_starts_with_space?(next_node) ->
         ""
+
+      # Trailing text can stay with the last inline tag when it fits on its line.
+      last? and tag_block?(prev_node) and text?(next_node) ->
+        flex_break(" ")
 
       # If we have a block followed by anything that is not a tag,
       # we force a break.

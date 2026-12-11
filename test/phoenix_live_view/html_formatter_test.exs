@@ -812,6 +812,14 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_doesnt_change("<b><i>y</i>x </b>\n")
   end
 
+  test "keeps trailing text with the last inline tag when they fit on a new line" do
+    assert_formatter_output("<i>y</i> <b>z</b> x", "<i>y</i>\n<b>z</b> x\n", line_length: 12)
+
+    assert_formatter_output("<br /> <i>y</i> \u00A0", "<br />\n<i>y</i> \u00A0\n",
+      line_length: 12
+    )
+  end
+
   test "text between inline elements" do
     assert_formatter_doesnt_change(
       """
