@@ -2509,6 +2509,13 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "keeps literal strings as expressions in special attributes" do
+    assert_formatter_doesnt_change(~S"""
+    <div :if={"plain"}></div>
+    <div :for={x <- @xs} :key={"k"}></div>
+    """)
+  end
+
   test "keeps string expressions that require Elixir or HTML escaping" do
     assert_formatter_doesnt_change(~S"""
     <p title={"a\nb"}></p>

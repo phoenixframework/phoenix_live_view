@@ -545,9 +545,9 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp render_attribute({attr, {:expr, value, meta}, _}, _formatters, opts) do
     case expr_to_quoted(value, meta, opts) do
       {{:__block__, meta, [string]} = block, []} when is_binary(string) ->
-        # Quoted HTML attributes interpret neither Elixir escapes nor the
-        # HTML escaping applied to interpolated strings.
-        if meta[:delimiter] == "\"\"\"" or
+        # Special attributes require expressions. For other attributes,
+        # flattening must preserve both Elixir and HTML escaping.
+        if String.starts_with?(attr, ":") or meta[:delimiter] == "\"\"\"" or
              String.contains?(string, ["\\", "\"", "'", "&", "<", ">"]) do
           group(concat(["#{attr}={", quoted_to_code_algebra(block, [], opts), "}"]))
         else
