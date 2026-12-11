@@ -428,6 +428,14 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     to_tree(tokens, buffer, stack, state)
   end
 
+  # An HTML closing tag cannot cross an open EEx block, with or without clauses.
+  defp to_tree([{:close, _, name, meta} | _], _buffer, [block | _], _state)
+       when elem(block, 0) == :eex_block do
+    opening = elem(block, 2)
+    message = "expected closing <% end %> for EEx block at line #{opening.line} before </#{name}>"
+    {:error, meta.line, meta.column, message}
+  end
+
   # Mismatched close tag
   defp to_tree(
          [{:close, _close_type, close_name, close_meta} | _tokens],

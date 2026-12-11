@@ -50,6 +50,8 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     for {input, message} <- [
           {"<%", "expected closing"},
           {"<!--<%\n%>d", "1:1: expected closing `-->` for comment"},
+          {"<div><%= if true do %></div>", "expected closing <% end %>"},
+          {"<div><%= if true do %><% else %></div>", "expected closing <% end %>"},
           {"<%do%>", "without closing EEx block"},
           {"<%if true do%><%else%>", "without closing EEx block"},
           {"<!--<%do%>--><%end%>", "expected closing `-->` for comment"}

@@ -37,6 +37,20 @@ defmodule Phoenix.LiveView.TagEngine.ParserTest do
   end
 
   describe "eex blocks" do
+    test "rejects a closing tag across an EEx block with or without middle clauses" do
+      for middle <- ["", "<% else %>"] do
+        error =
+          assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, fn ->
+            parse("<div>\n  <%= if true do %>#{middle}\n</div>")
+          end
+
+        assert {error.line, error.column} == {3, 1}
+
+        assert error.description =~
+                 "expected closing <% end %> for EEx block at line 2 before </div>"
+      end
+    end
+
     test "merges split clause middle expressions" do
       source =
         "<%= with {:ok, x} <- @res do %>\n  {x}\n<% else %>\n  <% _ -> %>\n    bad\n<% end %>"
