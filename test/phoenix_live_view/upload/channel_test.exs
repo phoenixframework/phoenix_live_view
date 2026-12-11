@@ -281,6 +281,14 @@ defmodule Phoenix.LiveView.UploadChannelTest do
              Phoenix.ChannelTest.subscribe_and_join(socket, "lvu:123", %{"token" => "bad"})
   end
 
+  test "rejects a signed token that is not an upload token" do
+    {:ok, socket} = Phoenix.ChannelTest.connect(Phoenix.LiveView.Socket, %{})
+    token = LiveView.Static.sign_token(@endpoint, %{id: "phx-123", view: UploadLive})
+
+    assert {:error, %{reason: :invalid_token}} =
+             Phoenix.ChannelTest.subscribe_and_join(socket, "lvu:123", %{"token" => token})
+  end
+
   test "ignores upload entries for a ref that is no longer allowed" do
     # :other keeps the ref lookup non-empty, as it was in the reported crash
     {:ok, lv} =
