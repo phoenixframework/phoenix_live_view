@@ -26,6 +26,14 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert second_pass == code
   end
 
+  test "formats script and style bodies consistently before interpolations" do
+    assert_formatter_output("<script>a</script>{@x}", "<script>\n  a\n</script>\n{@x}\n")
+
+    assert_formatter_output("<style>a</style><%= @x %>", "<style>\n  a\n</style>\n{@x}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "preserves the start of a style following another style" do
     assert_formatter_output(
       "<style></style><style>\nö\n\nÄ</style>p",

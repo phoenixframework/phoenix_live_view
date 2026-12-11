@@ -391,6 +391,11 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   defp may_set_preserve_on_block(buffer, _text), do: buffer
 
+  # Script and style already force a break before the next interpolation.
+  defp set_preserve_on_block([{:block, :tag, name, _, _, _, _} | _] = buffer)
+       when name in ["script", "style"],
+       do: buffer
+
   # Set preserve on block when it is immediately followed by interpolation.
   defp set_preserve_on_block([{:block, type, name, attrs, block, meta, close_meta} | rest]) do
     [{:block, type, name, attrs, block, Map.put(meta, :mode, :preserve), close_meta} | rest]
