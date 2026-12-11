@@ -742,6 +742,12 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "does not accumulate line breaks between preserved inline text and a block" do
+    assert_formatter_doesnt_change("<b> x <div>y</div></b>\n")
+    assert_formatter_doesnt_change("<b><div>y</div> x </b>\n")
+    assert_formatter_doesnt_change("<b> x\n<div>y</div>\nx </b>\n")
+  end
+
   test "does not add another space before preserved inline text" do
     assert_formatter_output("<b> <i>y</i> x </b>", "<b><i>y</i> x </b>\n")
     assert_formatter_doesnt_change("<b><br /> x </b>\n")
