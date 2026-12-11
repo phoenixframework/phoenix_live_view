@@ -239,7 +239,7 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
       | text_to_acc(buffer, acc, line, column, [])
     ]
 
-    handle_text(rest, line, column + 9, [], acc, state)
+    handle_text(rest, line, column + byte_size("</style>"), [], acc, state)
   end
 
   defp handle_style("\r\n" <> rest, line, _column, buffer, acc, state) do

@@ -25,6 +25,13 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert second_pass == code
   end
 
+  test "preserves the start of a style following another style" do
+    assert_formatter_output(
+      "<style></style><style>\nö\n\nÄ</style>p",
+      "<style>\n</style><style>ö\n\nÄ</style>p\n"
+    )
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
