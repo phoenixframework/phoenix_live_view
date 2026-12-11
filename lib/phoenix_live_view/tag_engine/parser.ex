@@ -436,13 +436,14 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
   end
 
   # An HTML closing tag cannot cross an open EEx block, with or without clauses.
-  defp to_tree([{:close, _, _, meta} | _], _buffer, [block | _], state)
+  defp to_tree([{:close, _, name, meta} | _], _buffer, [block | _], state)
        when elem(block, 0) == :eex_block do
     opening = elem(block, 2)
+    tag_name = Map.get(meta, :tag_name, name)
 
     message =
-      "unexpected closing tag </#{meta.tag_name}> inside EEx block opened at line #{opening.line}" <>
-        void_tag_note(meta.tag_name, state)
+      "unexpected closing tag </#{tag_name}> inside EEx block opened at line #{opening.line}" <>
+        void_tag_note(tag_name, state)
 
     {:error, meta.line, meta.column, message}
   end

@@ -90,6 +90,17 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     end
   end
 
+  test "reports script and style closing tags inside an open EEx block" do
+    for tag <- ["script", "style"] do
+      error =
+        assert_raise ParseError, fn ->
+          HTMLFormatter.format("<#{tag}><%= if @a do %></#{tag}>", [])
+        end
+
+      assert error.description =~ "unexpected closing tag </#{tag}> inside EEx block"
+    end
+  end
+
   test "reports tags left open across EEx clauses" do
     error =
       assert_raise ParseError, fn ->

@@ -38,16 +38,16 @@ defmodule Phoenix.LiveView.TagEngine.ParserTest do
 
   describe "eex blocks" do
     test "rejects a closing tag across an EEx block with or without middle clauses" do
-      for middle <- ["", "<% else %>"] do
+      for tag <- ["div", "script", "style"], middle <- ["", "<% else %>"] do
         error =
           assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, fn ->
-            parse("<div>\n  <%= if true do %>#{middle}\n</div>")
+            parse("<#{tag}>\n  <%= if true do %>#{middle}\n</#{tag}>")
           end
 
         assert {error.line, error.column} == {3, 1}
 
         assert error.description =~
-                 "unexpected closing tag </div> inside EEx block opened at line 2"
+                 "unexpected closing tag </#{tag}> inside EEx block opened at line 2"
       end
     end
 
