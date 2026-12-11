@@ -93,6 +93,13 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         |> to_algebra(context)
         |> maybe_force_unfit()
 
+      # Spaces between a block and an expression become a line break.
+      # Treat them like the newline the next formatting pass will see.
+      next_type =
+        if prev_type == :block and text?(next_node) and next_doc == empty(),
+          do: :newline,
+          else: next_type
+
       doc =
         cond do
           prev_type == :inline and next_type == :inline ->
@@ -224,7 +231,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       children
       |> Inspect.Algebra.format(:infinity)
       |> IO.iodata_to_binary()
-      |> String.split(["\r\n", "\n"])
+      |> String.split(["\r\n", "\n", "\r"])
       |> Enum.drop_while(&(Tokenizer.trim_leading(&1) == ""))
 
     indentation =
@@ -618,13 +625,17 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp maybe_force_unfit(doc), do: doc
 
   defp trim_block_newlines(block, inline?) do
+    # Decide whether both edges can stay inline before preserving either one.
+    inline? =
+      inline? and not match?({:text, _, %{newlines_after_text: n}} when n > 0, List.last(block))
+
     {tail, first_force?} =
       pop_head_if_only_spaces_or_newlines(block, inline?, :newlines_before_text)
 
     {block, last_force?} =
       tail
       |> Enum.reverse()
-      |> pop_head_if_only_spaces_or_newlines(inline?, :newlines_after_text)
+      |> pop_head_if_only_spaces_or_newlines(inline? and not first_force?, :newlines_after_text)
 
     force? = if Enum.empty?(block), do: false, else: first_force? or last_force?
 

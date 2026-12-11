@@ -351,7 +351,9 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   # Buffer processing callback for Parser - handles preserve mode propagation and text metadata
   defp process_buffer([{:text, text, meta} | rest]) do
-    rest = may_set_preserve_on_block(rest, text)
+    # Comments are formatted as separate blocks, even when adjacent to a tag.
+    rest =
+      if String.starts_with?(text, "<!--"), do: rest, else: may_set_preserve_on_block(rest, text)
 
     meta =
       meta
@@ -452,7 +454,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     leading_newlines = count_newlines_before_text(leading)
 
     acc =
-      if leading_newlines > 1 do
+      if acc != [] and leading_newlines > 1 do
         meta = %{
           newlines_before_text: leading_newlines,
           newlines_after_text: count_newlines_after_text(leading)
@@ -471,7 +473,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     trailing_newlines = count_newlines_before_text(trailing)
 
     acc =
-      if trailing_newlines > 1 do
+      if rest != [] and trailing_newlines > 1 do
         meta = %{
           newlines_before_text: trailing_newlines,
           newlines_after_text: count_newlines_after_text(trailing)

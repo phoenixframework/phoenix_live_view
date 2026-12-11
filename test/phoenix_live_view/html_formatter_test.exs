@@ -76,6 +76,15 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_doesnt_change("\u00A0<!-- comment -->\u00A0\n")
   end
 
+  test "normalizes whitespace in a single pass" do
+    assert_formatter_output("<style>/\r</style>", "<style>\n  /\n</style>\n")
+    assert_formatter_output("<b> x\n\n\n  </b>", "<b>\n  x\n</b>\n")
+    assert_formatter_output("<b>\n x </b>", "<b>\n  x\n</b>\n")
+    assert_formatter_output("\n\n<!---->\n\n", "<!---->\n")
+    assert_formatter_output("<div></div> {}", "<div></div>\n{}\n")
+    assert_formatter_output("<div> x</div><!---->", "<div>x</div>\n<!---->\n")
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
