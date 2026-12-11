@@ -281,6 +281,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   alias Phoenix.LiveView.HTMLAlgebra
   alias Phoenix.LiveView.TagEngine.Parser
+  alias Phoenix.LiveView.TagEngine.Tokenizer
   alias Phoenix.LiveView.TagEngine.Tokenizer.ParseError
 
   # Default line length to be used in case nothing is specified in the `.formatter.exs` options.
@@ -377,7 +378,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
          text
        ) do
     mode =
-      if String.trim_leading(text) != "" and :binary.first(text) not in ~c"\s\t\n\r" do
+      if text != "" and :binary.first(text) not in ~c"\s\t\n\r\f" do
         :preserve
       else
         Map.get(meta, :mode, :normal)
@@ -413,29 +414,13 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     end
   end
 
-  defp leading_whitespace(binary) do
-    binary_part(binary, 0, count_leading_whitespace(binary, 0))
+  defp leading_whitespace(text) do
+    binary_part(text, 0, byte_size(text) - byte_size(Tokenizer.trim_leading(text)))
   end
 
-  defp count_leading_whitespace(<<char, rest::binary>>, count) when char in ~c"\s\t\n\r",
-    do: count_leading_whitespace(rest, count + 1)
-
-  defp count_leading_whitespace(_rest, count),
-    do: count
-
-  defp trailing_whitespace(binary) do
-    trailing_whitespace(binary, byte_size(binary) - 1, 0)
-  end
-
-  defp trailing_whitespace(binary, pos, len) do
-    try do
-      :binary.at(binary, pos)
-    rescue
-      _ -> binary_part(binary, byte_size(binary) - len, len)
-    else
-      char when char in [?\s, ?\t, ?\n, ?\r] -> trailing_whitespace(binary, pos - 1, len + 1)
-      _ -> binary_part(binary, byte_size(binary) - len, len)
-    end
+  defp trailing_whitespace(text) do
+    offset = byte_size(Tokenizer.trim_trailing(text))
+    binary_part(text, offset, byte_size(text) - offset)
   end
 
   # Tree transformation - augments Parser output with formatter metadata
@@ -479,7 +464,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
       end
 
     comment_meta = %{newlines_before_text: 0, newlines_after_text: 0}
-    comment = {:html_comment, [{:text, String.trim(text), comment_meta}]}
+    comment = {:html_comment, [{:text, Tokenizer.trim(text), comment_meta}]}
     acc = [comment | acc]
 
     trailing = trailing_whitespace(text)
@@ -505,7 +490,11 @@ defmodule Phoenix.LiveView.HTMLFormatter do
          [{:text, text, %{context: [:comment_start]} = meta} | rest],
          acc
        ) do
-    collect_comment(rest, [{:text, String.trim_leading(text), Map.delete(meta, :context)}], acc)
+    collect_comment(
+      rest,
+      [{:text, Tokenizer.trim_leading(text), Map.delete(meta, :context)}],
+      acc
+    )
   end
 
   # Regular node - pass through
@@ -524,7 +513,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
       newlines_after_text: count_newlines_after_text(text)
     }
 
-    end_text = {:text, String.trim_trailing(text), meta}
+    end_text = {:text, Tokenizer.trim_trailing(text), meta}
     block = Enum.reverse([end_text | comment_buffer])
     comment = {:html_comment, block}
     reduce_html_comments(rest, [comment | acc])

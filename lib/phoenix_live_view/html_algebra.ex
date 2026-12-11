@@ -3,6 +3,8 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   import Inspect.Algebra, except: [format: 2]
 
+  alias Phoenix.LiveView.TagEngine.Tokenizer
+
   @languages ~w(style script)
 
   # Reference for all inline elements so that we can tell the formatter to not
@@ -184,7 +186,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp text?({:text, _, _}), do: true
   defp text?(_), do: false
 
-  @codepoints ~c"\s\n\r\t"
+  @codepoints ~c"\s\n\r\t\f"
 
   defp text_starts_with_space?({:text, text, _meta}) when text != "",
     do: :binary.first(text) in @codepoints
@@ -223,7 +225,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       |> Inspect.Algebra.format(:infinity)
       |> IO.iodata_to_binary()
       |> String.split(["\r\n", "\n"])
-      |> Enum.drop_while(&(String.trim_leading(&1) == ""))
+      |> Enum.drop_while(&(Tokenizer.trim_leading(&1) == ""))
 
     indentation =
       lines
@@ -407,7 +409,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         {:inline,
          text
          |> String.split(["\r\n", "\n"])
-         |> Enum.map(&String.trim/1)
+         |> Enum.map(&Tokenizer.trim/1)
          |> Enum.drop_while(&(&1 == ""))
          |> text_to_algebra(0, [])}
     end
@@ -605,7 +607,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   def classify_leading(text), do: classify_leading(text, :spaces)
 
-  def classify_leading(<<char, rest::binary>>, mode) when char in [?\s, ?\t],
+  def classify_leading(<<char, rest::binary>>, mode) when char in [?\s, ?\t, ?\f, ?\r],
     do: classify_leading(rest, mode)
 
   def classify_leading(<<?\n, rest::binary>>, _), do: classify_leading(rest, :newline)
@@ -637,7 +639,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     force? = Map.fetch!(meta, newlines_key) > 0
 
     cond do
-      String.trim_leading(text) == "" ->
+      Tokenizer.trim_leading(text) == "" ->
         {tail, force?}
 
       inline? and not force? and whitespace_around?(text, newlines_key) ->
@@ -652,8 +654,8 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   defp pop_head_if_only_spaces_or_newlines(block, _inline?, _where), do: {block, false}
 
-  defp cleanup_extra_spaces(text, :newlines_before_text), do: " " <> String.trim_leading(text)
-  defp cleanup_extra_spaces(text, :newlines_after_text), do: String.trim_trailing(text) <> " "
+  defp cleanup_extra_spaces(text, :newlines_before_text), do: " " <> Tokenizer.trim_leading(text)
+  defp cleanup_extra_spaces(text, :newlines_after_text), do: Tokenizer.trim_trailing(text) <> " "
 
   defp whitespace_around?(text, :newlines_before_text), do: :binary.first(text) in ~c"\s\t"
   defp whitespace_around?(text, :newlines_after_text), do: :binary.last(text) in ~c"\s\t"

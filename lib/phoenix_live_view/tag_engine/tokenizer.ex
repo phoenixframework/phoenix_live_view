@@ -762,9 +762,28 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     [{type, name, attrs, meta} | acc]
   end
 
+  # Only HTML whitespace may be discarded. String.trim/1 also removes
+  # non-breaking spaces and other visible Unicode spacing characters.
+  @html_whitespace @space_chars ++ ~c"\r\n"
+
+  def trim(text), do: text |> trim_leading() |> trim_trailing()
+
+  def trim_leading(<<char, rest::binary>>) when char in @html_whitespace, do: trim_leading(rest)
+  def trim_leading(text), do: text
+
+  def trim_trailing(text), do: trim_trailing(text, byte_size(text))
+
+  defp trim_trailing(text, size) do
+    if size > 0 and :binary.at(text, size - 1) in @html_whitespace do
+      trim_trailing(text, size - 1)
+    else
+      binary_part(text, 0, size)
+    end
+  end
+
   defp strip_text_token_fully(tokens) do
     with [{:text, text, _} | rest] <- tokens,
-         "" <- String.trim_leading(text) do
+         "" <- trim_leading(text) do
       strip_text_token_fully(rest)
     else
       _ -> tokens

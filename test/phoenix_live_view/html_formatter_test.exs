@@ -68,6 +68,14 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     end
   end
 
+  test "trims only HTML whitespace around text" do
+    assert_formatter_output("<p> \u00A0x\u00A0 </p>", "<p>\u00A0x\u00A0</p>\n")
+    assert_formatter_doesnt_change("<p>\u00A0</p>\n")
+    assert_formatter_doesnt_change("\u00A0\n")
+    assert_formatter_doesnt_change("<b> \u2003x\u2003 </b>\n")
+    assert_formatter_doesnt_change("\u00A0<!-- comment -->\u00A0\n")
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
