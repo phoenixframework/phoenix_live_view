@@ -557,7 +557,11 @@ defmodule Phoenix.LiveView.HTMLFormatter do
         {augment_nodes(children, state), Map.put(meta, :mode, :normal)}
       end
 
-    maybe_format_tag({:block, type, name, attrs, children, meta, close_meta}, state)
+    if mode == :preserve and List.keymember?(attrs, "phx-no-format", 0) do
+      {:block, type, name, attrs, children, Map.put(meta, :no_format, true), close_meta}
+    else
+      maybe_format_tag({:block, type, name, attrs, children, meta, close_meta}, state)
+    end
   end
 
   # Recursively augment eex_block children

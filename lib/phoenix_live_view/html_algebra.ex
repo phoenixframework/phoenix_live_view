@@ -229,40 +229,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
        when name in @languages do
     children = block_to_algebra(block, %{context | mode: :preserve})
 
-    # Convert the whole block to text as there are no
-    # tags inside script/style, only text and EEx blocks.
-    lines =
-      children
-      |> Inspect.Algebra.format(:infinity)
-      |> IO.iodata_to_binary()
-      |> String.split(["\r\n", "\n", "\r"])
-      |> Enum.drop_while(&(Tokenizer.trim_leading(&1) == ""))
-
-    indentation =
-      lines
-      |> Enum.map(&count_indentation(&1, 0))
-      |> Enum.min(fn -> :infinity end)
-      |> case do
-        :infinity -> 0
-        min -> min
-      end
-
-    doc =
-      case lines do
-        [] ->
-          line()
-
-        _ ->
-          text =
-            lines
-            |> Enum.map(&remove_indentation(&1, indentation))
-            |> text_to_algebra(0, [])
-
-          case meta do
-            %{mode: :preserve} -> text
-            _ -> concat(nest(concat(line(), text), 2), line())
-          end
-      end
+    doc = if meta[:no_format], do: children, else: format_language(children, meta)
 
     group =
       concat([format_tag_open(name, attrs, context), doc, "</#{name}>"])
@@ -435,6 +402,42 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
          |> Enum.map(&Tokenizer.trim/1)
          |> Enum.drop_while(&(&1 == ""))
          |> text_to_algebra(0, [])}
+    end
+  end
+
+  defp format_language(children, meta) do
+    # Convert the whole block to text as there are no
+    # tags inside script/style, only text and EEx blocks.
+    lines =
+      children
+      |> Inspect.Algebra.format(:infinity)
+      |> IO.iodata_to_binary()
+      |> String.split(["\r\n", "\n", "\r"])
+      |> Enum.drop_while(&(Tokenizer.trim_leading(&1) == ""))
+
+    indentation =
+      lines
+      |> Enum.map(&count_indentation(&1, 0))
+      |> Enum.min(fn -> :infinity end)
+      |> case do
+        :infinity -> 0
+        min -> min
+      end
+
+    case lines do
+      [] ->
+        line()
+
+      _ ->
+        text =
+          lines
+          |> Enum.map(&remove_indentation(&1, indentation))
+          |> text_to_algebra(0, [])
+
+        case meta do
+          %{mode: :preserve} -> text
+          _ -> concat(nest(concat(line(), text), 2), line())
+        end
     end
   end
 

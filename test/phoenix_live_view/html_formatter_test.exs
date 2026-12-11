@@ -2116,6 +2116,19 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "phx-no-format skips indentation and custom formatters for scripts and styles" do
+    defmodule UnexpectedTagFormatter do
+      def render_tag(_, _), do: raise("unexpected tag formatter call")
+    end
+
+    for tag <- ["script", "style"] do
+      input = "<#{tag} phx-no-format>\n   a\n    b\n\n</#{tag}>\n"
+      assert_formatter_doesnt_change(input)
+      assert_formatter_doesnt_change(input, tag_formatters: %{tag => UnexpectedTagFormatter})
+      assert_formatter_doesnt_change("<#{tag} phx-no-format></#{tag}>\n")
+    end
+  end
+
   test "respect interpolation when phx-no-format is present" do
     assert_formatter_doesnt_change("""
     <title data-prefix={@prefix} data-default={@default} data-suffix={@suffix} phx-no-format>{@prefix}{render_present(render_slot(@inner_block), @default)}{@suffix}</title>
