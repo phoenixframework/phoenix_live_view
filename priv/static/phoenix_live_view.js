@@ -603,6 +603,9 @@ var LiveView = (() => {
       this.putPrivate(el, "destroyed", true);
     },
     findPhxChildrenInFragment(html, parentId) {
+      if (!new RegExp(PHX_PARENT_ID, "i").test(html)) {
+        return [];
+      }
       const template = document.createElement("template");
       template.innerHTML = html;
       return this.findPhxChildren(template.content, parentId);
@@ -2571,17 +2574,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       const reportError = (code, message, metadata, context) => view.logError(code, message, metadata, context);
       let targetContainer = this.targetContainer;
       if (this.targetCID) {
-        const closestLock = targetContainer.closest(`[${PHX_REF_LOCK}]`);
-        if (closestLock && !closestLock.isSameNode(targetContainer) && view.ownsElement(closestLock)) {
-          const clonedTree = dom_default.private(closestLock, PHX_REF_LOCK);
-          if (clonedTree) {
-            targetContainer = clonedTree.querySelector(
-              `[data-phx-component="${this.targetCID}"]`
-            );
-            if (!targetContainer)
-              return;
-          }
-        }
+        const componentTarget = this.componentPatchTarget(targetContainer);
+        if (!componentTarget)
+          return;
+        targetContainer = componentTarget;
       }
       const focused = liveSocket.getActiveElement();
       const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
@@ -2773,6 +2769,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (fromEl.type === "number" && fromEl.validity && fromEl.validity.badInput) {
               return false;
             }
+            if (!dom_default.isPhxChild(toEl) && this.copyNestedPrivateLock(fromEl, toEl)) {
+              return false;
+            }
             fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
             if (dom_default.isPhxChild(toEl)) {
               const prevSession = fromEl.getAttribute(PHX_SESSION);
@@ -2784,7 +2783,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               dom_default.applyStickyOperations(fromEl);
               return false;
             }
-            this.copyNestedPrivateLock(fromEl, toEl);
             dom_default.copyPrivates(toEl, fromEl);
             if (dom_default.isPortalTemplate(toEl)) {
               portalCallbacks.push(() => this.teleport(toEl, morph));
@@ -3066,6 +3064,20 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     skipCIDSibling(el) {
       return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
     }
+    componentPatchTarget(target, boundary = null) {
+      var _a, _b;
+      let outermostLock = null;
+      for (let lock = (_a = target.parentElement) == null ? void 0 : _a.closest(`[${PHX_REF_LOCK}]`); lock && lock !== boundary; lock = (_b = lock.parentElement) == null ? void 0 : _b.closest(`[${PHX_REF_LOCK}]`)) {
+        if (boundary === null && !this.view.ownsElement(lock))
+          break;
+        outermostLock = lock;
+      }
+      if (!outermostLock)
+        return target;
+      const clone2 = this.maybeCloneLockedElement(outermostLock, false);
+      const component = dom_default.findComponent(this.view.id, this.targetCID, clone2);
+      return component ? this.componentPatchTarget(component, clone2) : null;
+    }
     maybeCloneLockedElement(fromEl, isFocusedFormEl) {
       if (!fromEl.hasAttribute(PHX_REF_SRC))
         return fromEl;
@@ -3082,8 +3094,13 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     }
     copyNestedPrivateLock(fromEl, toEl) {
       if (this.undoRef === null || !dom_default.private(toEl, PHX_REF_LOCK))
-        return;
+        return false;
       dom_default.putPrivate(fromEl, PHX_REF_LOCK, dom_default.private(toEl, PHX_REF_LOCK));
+      if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
+        fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
+        fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
+      }
+      return true;
     }
     teleport(el, morph) {
       const targetSelector = el.getAttribute(PHX_PORTAL);
@@ -4944,12 +4961,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (this.root === this) {
         this.formsForRecovery = this.getFormsForRecovery();
       }
-      if (this.isMain() && window.history.state === null) {
-        browser_default.pushState("replace", {
-          type: "patch",
-          id: this.id,
-          position: this.liveSocket.currentHistoryPosition
-        });
+      if (this.isMain()) {
+        if (window.history.state === null) {
+          browser_default.pushState("replace", {
+            type: "patch",
+            id: this.id,
+            position: this.liveSocket.currentHistoryPosition
+          });
+        } else {
+          browser_default.updateCurrentState((state) => __spreadProps(__spreadValues({}, state), { id: this.id }));
+        }
       }
       if (liveview_version !== this.liveSocket.version()) {
         console.warn(
@@ -5214,6 +5235,9 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       var _a;
       const phxChange = this.binding("change");
       const oldForms = this.root.formsForRecovery;
+      if (Object.keys(oldForms).length === 0) {
+        return callback();
+      }
       const template = document.createElement("template");
       template.innerHTML = html;
       if (!template.content.firstElementChild) {
@@ -6768,7 +6792,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       }).reduce((acc, form) => {
         acc[form.id] = form;
         return acc;
-      }, {});
+      }, /* @__PURE__ */ Object.create(null));
     }
     maybePushComponentsDestroyed(destroyedCIDs) {
       let willDestroyCIDs = destroyedCIDs.filter((cid) => {
