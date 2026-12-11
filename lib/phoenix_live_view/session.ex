@@ -55,7 +55,7 @@ defmodule Phoenix.LiveView.Session do
       {:error, :expired}
   """
   def verify_session(endpoint, topic, session_token, static_token) do
-    with {:ok, %{id: id} = session} <- Static.verify_token(endpoint, session_token),
+    with {:ok, %{id: id} = session} <- verify_session_token(endpoint, session_token),
          :ok <- verify_topic(topic, id),
          {:ok, static} <- verify_static_token(endpoint, id, static_token) do
       merged_session = Map.merge(session, static)
@@ -92,13 +92,36 @@ defmodule Phoenix.LiveView.Session do
   defp verify_topic("lv:" <> session_id, session_id), do: :ok
   defp verify_topic(_topic, _session_id), do: {:error, :invalid}
 
+  # Session and static tokens share the same salt. Changing the salt would
+  # invalidate tokens of pages rendered before an upgrade, so we tell them
+  # apart by their keys: only session tokens have :view and only static
+  # tokens have :assign_new. We also only take the static fields, so a
+  # static token can never override the view, router, or live session.
+  defp verify_session_token(endpoint, token) do
+    case Static.verify_token(endpoint, token) do
+      {:ok, %{id: _, view: _} = session} when not is_map_key(session, :assign_new) ->
+        {:ok, session}
+
+      {:ok, _} ->
+        {:error, :invalid}
+
+      {:error, _} = error ->
+        error
+    end
+  end
+
   defp verify_static_token(_endpoint, _id, nil), do: {:ok, %{assign_new: []}}
 
   defp verify_static_token(endpoint, id, token) do
     case Static.verify_token(endpoint, token) do
-      {:ok, %{id: ^id}} = ok -> ok
-      {:ok, _} -> {:error, :invalid}
-      {:error, _} = error -> error
+      {:ok, %{id: ^id, assign_new: _} = static} when not is_map_key(static, :view) ->
+        {:ok, Map.take(static, [:flash, :assign_new])}
+
+      {:ok, _} ->
+        {:error, :invalid}
+
+      {:error, _} = error ->
+        error
     end
   end
 end
