@@ -98,6 +98,9 @@ defmodule Phoenix.LiveView.UploadChannel do
       {:error, reason} when reason in [:expired, :invalid, :outdated] ->
         {:error, %{reason: :invalid_token}}
 
+      {:ok, _invalid} ->
+        {:error, %{reason: :invalid_token}}
+
       {:error, reason} when reason in [:already_registered, :disallowed] ->
         {:error, %{reason: reason}}
     end

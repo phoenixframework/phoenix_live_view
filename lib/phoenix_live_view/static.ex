@@ -102,6 +102,9 @@ defmodule Phoenix.LiveView.Static do
             when is_integer(status) ->
               {status, exception, errored_view, stack}
 
+            {:ok, _invalid} ->
+              {500, nil, nil, []}
+
             {:error, _reason} ->
               {500, nil, nil, []}
           end

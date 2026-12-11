@@ -646,6 +646,16 @@ defmodule Phoenix.LiveView.LiveViewTest do
       assert %{"set-cookie" => "__phoenix_reload_status__=;" <> _} = Map.new(resp_headers)
     end
 
+    test "a signed token that is not a reload status token results in a 500", %{conn: conn} do
+      token = Phoenix.LiveView.Static.sign_token(@endpoint, %{id: "phx-123", view: Foo})
+
+      assert_raise Phoenix.LiveView.ReloadError, ~r/during connected mount sending a 500/, fn ->
+        conn
+        |> put_req_cookie("__phoenix_reload_status__", token)
+        |> get("/thermo")
+      end
+    end
+
     test "4xx reload status cookie is cleared when the request does not render the LiveView",
          %{conn: conn} do
       assert {%{reason: "reload", token: token}, _} =
