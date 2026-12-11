@@ -299,6 +299,13 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   end
 
   defp to_algebra({:block, _type, _name, attrs, block, %{tag_name: name}, _close_meta}, context) do
+    context =
+      if context.migrate and List.keymember?(attrs, "phx-no-curly-interpolation", 0) do
+        %{context | migrate: false}
+      else
+        context
+      end
+
     inline? = inline?(name, context)
     {block, force_newline?} = trim_block_newlines(block, inline?)
     inline? = inline? and not force_newline?

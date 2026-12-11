@@ -536,6 +536,26 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "only migrates EEx where curly interpolation is enabled" do
+    assert_formatter_output(
+      """
+      <div phx-no-curly-interpolation>
+        <%= @first %>
+        <p><%= @second %></p>
+      </div>
+      <p><%= @third %></p>
+      """,
+      """
+      <div phx-no-curly-interpolation>
+        <%= @first %>
+        <p><%= @second %></p>
+      </div>
+      <p>{@third}</p>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "migrates from eex to curly braces" do
     input = """
       <section>
