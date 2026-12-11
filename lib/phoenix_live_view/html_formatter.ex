@@ -262,7 +262,8 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   In case you don't want part of your HTML to be automatically formatted.
   You can use the special `phx-no-format` attribute so that the formatter will
-  skip the element block. Note that this attribute will not be rendered.
+  skip the element block. For scripts and styles, this also skips custom
+  `:tag_formatters`. Note that this attribute will not be rendered.
 
   Therefore:
 
@@ -563,7 +564,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
       end
 
     if mode == :preserve and List.keymember?(attrs, "phx-no-format", 0) do
-      {:block, type, name, attrs, children, Map.put(meta, :no_format, true), close_meta}
+      {:block, type, name, attrs, children, meta, close_meta}
     else
       maybe_format_tag({:block, type, name, attrs, children, meta, close_meta}, state)
     end

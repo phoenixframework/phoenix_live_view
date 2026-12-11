@@ -34,10 +34,19 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "preserves multiline scripts and styles followed directly by text" do
+    for tag <- ["script", "style"] do
+      assert_formatter_output(
+        "<p><#{tag}>s\nt</#{tag}>z</p>",
+        "<p>\n  <#{tag}>s\nt</#{tag}>z\n</p>\n"
+      )
+    end
+  end
+
   test "preserves the start of a style following another style" do
     assert_formatter_output(
       "<style></style><style>\nö\n\nÄ</style>p",
-      "<style>\n</style><style>ö\n\nÄ</style>p\n"
+      "<style>\n</style><style>\nö\n\nÄ</style>p\n"
     )
   end
 
@@ -2140,6 +2149,11 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
       assert_formatter_doesnt_change(input)
       assert_formatter_doesnt_change(input, tag_formatters: %{tag => UnexpectedTagFormatter})
       assert_formatter_doesnt_change("<#{tag} phx-no-format></#{tag}>\n")
+
+      assert_formatter_doesnt_change(
+        "<div>\n  <#{tag} phx-no-format>\n<%= @x %>\n  </#{tag}>\n</div>\n",
+        migrate_eex_to_curly_interpolation: true
+      )
     end
   end
 

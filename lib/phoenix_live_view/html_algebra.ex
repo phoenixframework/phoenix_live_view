@@ -233,7 +233,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
        when name in @languages do
     children = block_to_algebra(block, %{context | mode: :preserve})
 
-    doc = if meta[:no_format], do: children, else: format_language(children, meta)
+    doc = if meta.mode == :preserve, do: children, else: format_language(children)
 
     group =
       concat([format_tag_open(name, attrs, context), doc, "</#{name}>"])
@@ -409,7 +409,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     end
   end
 
-  defp format_language(children, meta) do
+  defp format_language(children) do
     # Convert the whole block to text as there are no
     # tags inside script/style, only text and EEx blocks.
     lines =
@@ -438,10 +438,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
           |> Enum.map(&remove_indentation(&1, indentation))
           |> text_to_algebra(0, [])
 
-        case meta do
-          %{mode: :preserve} -> text
-          _ -> concat(nest(concat(line(), text), 2), line())
-        end
+        concat(nest(concat(line(), text), 2), line())
     end
   end
 
