@@ -3276,7 +3276,7 @@ describe("View + Component", function () {
       );
     });
 
-    test("applies updates that were skipped because of the lock", () => {
+    test("applies updates that were deferred because of the lock", () => {
       const liveSocket = new LiveSocket("/live", Socket);
       const el = rootContainer("<span>hello</span>");
       const view = simulateJoinedView(el, liveSocket);

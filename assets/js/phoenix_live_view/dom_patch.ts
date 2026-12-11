@@ -27,7 +27,7 @@ import View from "./view";
 import LiveSocket from "./live_socket";
 
 // The temporary parent of parked nodes must never match an incoming HTML element.
-const hiddenKey = Symbol("hidden");
+const parkedKey = Symbol("parked");
 
 type Stream = Set<any>;
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
@@ -61,9 +61,9 @@ export default class DOMPatch {
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
   // IDs and magic IDs that are in a locked element on the server
-  private skippedIDs = new Set<string>();
+  private deferredIDs = new Set<string>();
   // stream operations that delete items in a locked element
-  private frozenStreams: any[] = [];
+  private deferredStreams: any[] = [];
 
   constructor(
     view: View,
@@ -143,8 +143,8 @@ export default class DOMPatch {
     const phxViewportBottom = liveSocket.binding(PHX_VIEWPORT_BOTTOM);
     const phxTriggerExternal = liveSocket.binding(PHX_TRIGGER_ACTION);
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
-    const parkedInputs = view.hidden.hasChildNodes()
-      ? new Set(DOM.all(view.hidden, "input:not([value])"))
+    const parkedInputs = view.parked.hasChildNodes()
+      ? new Set(DOM.all(view.parked, "input:not([value])"))
       : null;
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
@@ -167,7 +167,7 @@ export default class DOMPatch {
           targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
-          if (node === view.hidden) return hiddenKey;
+          if (node === view.parked) return parkedKey;
           if (!(node instanceof Element)) return null;
           if (DOM.isPhxDestroyed(node)) {
             return null;
@@ -288,7 +288,7 @@ export default class DOMPatch {
             return true;
           }
 
-          if (el === view.hidden) {
+          if (el === view.parked) {
             return false;
           }
           if (el.getAttribute(PHX_PRUNE) !== null) {
@@ -309,7 +309,7 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
-          if (this.hideSkipped(el)) {
+          if (this.park(el)) {
             return false;
           }
           if (this.maybePendingRemove(el)) {
@@ -397,7 +397,7 @@ export default class DOMPatch {
           }
           if (DOM.isLocked(fromEl) && !DOM.isPhxChild(toEl)) {
             DOM.applyStickyOperations(fromEl);
-            this.skipLocked(fromEl, toEl);
+            this.deferLocked(fromEl, toEl);
             // Rendered only has the latest items of these containers, so we can't wait
             // for the ack to add them
             const selector = `[${phxUpdate}=append], [${phxUpdate}=prepend]`;
@@ -415,10 +415,10 @@ export default class DOMPatch {
             return false;
           }
           if (
-            this.frozenStreams.length > 0 &&
+            this.deferredStreams.length > 0 &&
             DOM.isPhxUpdate(fromEl, phxUpdate, [PHX_STREAM])
           ) {
-            this.removeFrozenItems(fromEl);
+            this.removeDeferredItems(fromEl);
           }
 
           // nested view handling
@@ -500,10 +500,10 @@ export default class DOMPatch {
           this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
         });
       });
-      if (view.hidden.hasChildNodes()) {
-        // Include previously hidden nodes in morphdom's keyed lookup so a move
+      if (view.parked.hasChildNodes()) {
+        // Include parked nodes in morphdom's keyed lookup so a move
         // back onto the page reuses the original.
-        targetContainer.appendChild(view.hidden);
+        targetContainer.appendChild(view.parked);
       }
       this.removeStreamItems();
 
@@ -525,7 +525,7 @@ export default class DOMPatch {
       }
 
       morph(targetContainer, html);
-      view.hidden.remove();
+      view.parked.remove();
 
       // normal patch complete, teleport elements now
       // and handle nested teleportation up to depth 5
@@ -537,9 +537,9 @@ export default class DOMPatch {
         teleportCount++;
       }
 
-      // Each portal has its own morph and can reclaim parked nodes or skip a
+      // Each portal has its own morph and can reclaim parked nodes or defer a
       // locked destination. Discard leftovers only after all of them have run.
-      this.cleanHidden();
+      this.discardParked();
 
       // check for any teleported elements that are not in the view any more
       // and remove them
@@ -560,12 +560,12 @@ export default class DOMPatch {
     });
 
     view.acknowledgePatch(
-      this.skippedIDs,
+      this.deferredIDs,
       // streams in locked elements
       [...this.streams].filter(
         (stream) =>
-          !this.frozenStreams.includes(stream) &&
-          !stream[1].some(([id]) => this.skippedIDs.has(id)),
+          !this.deferredStreams.includes(stream) &&
+          !stream[1].some(([id]) => this.deferredIDs.has(id)),
       ),
     );
 
@@ -824,8 +824,8 @@ export default class DOMPatch {
   }
 
   // The server has new content for a locked element. It is rendered again after the ack.
-  private skipLocked(fromEl: Element, toEl: Element) {
-    this.view.markSkipped(fromEl);
+  private deferLocked(fromEl: Element, toEl: Element) {
+    this.view.markDeferred(fromEl);
     // The surrounding template renders the locked element's attributes. Keep
     // that root eligible for rendering too, even if the element has no magic ID.
     let outer = toEl.parentElement?.closest(`[${PHX_MAGIC_ID}]`);
@@ -839,14 +839,14 @@ export default class DOMPatch {
       origin = src ? document.getElementById(src) : null;
       outer = origin?.closest(`[${PHX_MAGIC_ID}]`);
     }
-    if (outer) this.skippedIDs.add(outer.getAttribute(PHX_MAGIC_ID)!);
+    if (outer) this.deferredIDs.add(outer.getAttribute(PHX_MAGIC_ID)!);
     const visit = (root: Element | DocumentFragment) => {
       const els = DOM.all(root, `[id], [${PHX_MAGIC_ID}], template`);
       if (root instanceof Element) els.unshift(root);
       els.forEach((el) => {
         const magicID = el.getAttribute(PHX_MAGIC_ID);
-        if (magicID) this.skippedIDs.add(magicID);
-        if (el.id) this.skippedIDs.add(el.id);
+        if (magicID) this.deferredIDs.add(magicID);
+        if (el.id) this.deferredIDs.add(el.id);
         if (el instanceof HTMLTemplateElement) visit(el.content);
       });
     };
@@ -855,30 +855,30 @@ export default class DOMPatch {
     visit(toEl);
   }
 
-  // Elements that the server moved into a locked element are hidden until the ack. This
+  // Elements that the server moved into a locked element are parked until the ack. This
   // keeps their state and their own locks. Returns false if the element can be removed.
-  private hideSkipped(el: Element): boolean {
-    if (this.skippedIDs.size === 0) return false;
-    const isSkipped = (el: Element) =>
-      this.skippedIDs.has(el.id || el.getAttribute(PHX_MAGIC_ID) || "");
-    const hide = (el: Element) => this.view.hidden.appendChild(el);
-    if (isSkipped(el)) {
-      hide(el);
+  private park(el: Element): boolean {
+    if (this.deferredIDs.size === 0) return false;
+    const isDeferred = (el: Element) =>
+      this.deferredIDs.has(el.id || el.getAttribute(PHX_MAGIC_ID) || "");
+    const { parked } = this.view;
+    if (isDeferred(el)) {
+      parked.appendChild(el);
       return true;
     }
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`).forEach((child) => {
-      // it can already be hidden together with an element around it
-      if (isSkipped(child) && el.contains(child)) hide(child);
+      // it can already be parked together with an element around it
+      if (isDeferred(child) && el.contains(child)) parked.appendChild(child);
     });
     return false;
   }
 
-  // Removes hidden elements that are not part of a locked element any more.
-  private cleanHidden() {
+  // Removes parked elements that are not part of a locked element any more.
+  private discardParked() {
     // a component patch doesn't know the content of other locked elements
     if (this.targetCID !== null) return;
-    Array.from(this.view.hidden.children).forEach((el) => {
-      if (!this.hideSkipped(el)) {
+    Array.from(this.view.parked.children).forEach((el) => {
+      if (!this.park(el)) {
         el.remove();
         this.onNodeDiscarded(el);
       }
@@ -894,7 +894,7 @@ export default class DOMPatch {
 
   // Called before the morph. Items in a locked element stay for now.
   private removeStreamItems() {
-    this.frozenStreams = [...this.streams].filter((stream) => {
+    this.deferredStreams = [...this.streams].filter((stream) => {
       const items = this.deletedItems(stream);
       if (items.some((el) => this.view.isFrozen(el))) return true;
       items.forEach((el) => this.removeStreamChildElement(el));
@@ -904,8 +904,8 @@ export default class DOMPatch {
 
   // Called during the morph for each stream container that is not locked. The container
   // could have been in a locked element before.
-  private removeFrozenItems(container: Element) {
-    this.frozenStreams = this.frozenStreams.filter((stream) => {
+  private removeDeferredItems(container: Element) {
+    this.deferredStreams = this.deferredStreams.filter((stream) => {
       const items = this.deletedItems(stream).filter((el) =>
         container.contains(el),
       );
@@ -961,12 +961,12 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    const hidden = this.view.hidden;
-    if (hidden.hasChildNodes()) portalTarget.appendChild(hidden);
+    const { parked } = this.view;
+    if (parked.hasChildNodes()) portalTarget.appendChild(parked);
     try {
       morph(portalTarget, toTeleport.cloneNode(true), true);
     } finally {
-      hidden.remove();
+      parked.remove();
     }
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);

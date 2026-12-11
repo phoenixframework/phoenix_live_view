@@ -48,7 +48,7 @@ export default class ElementRef {
 
   /**
    * Returns functions that dispatch the undo events. They must be called after the updates
-   * that were skipped because of the lock are on the page.
+   * that were deferred because of the lock are on the page.
    */
   maybeUndo(ref, phxEvent): Array<() => void> {
     const events: Array<() => void> = [];

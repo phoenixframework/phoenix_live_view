@@ -118,7 +118,7 @@ describe("locked elements", () => {
     );
   });
 
-  test("show skipped updates and the reply in one step", () => {
+  test("show deferred updates and the reply in one step", () => {
     const html = (text: string) =>
       `<div id="lock"><b id="a" phx-hook="Hook">${text}</b></div>`;
     start(html("0"));
@@ -134,7 +134,7 @@ describe("locked elements", () => {
     expect(texts).toEqual(["2"]);
   });
 
-  test("keep the element and its hook while hidden", () => {
+  test("keep the element and its hook while parked", () => {
     const hook = (text: string) => `<b id="b" phx-hook="Hook">${text}</b>`;
     start(`<div id="a"></div>${hook("0")}`);
     calls = [];
@@ -153,7 +153,7 @@ describe("locked elements", () => {
     expect(calls).toEqual(["beforeUpdate b", "updated b"]);
   });
 
-  test("destroy the hook if the server removes a hidden element", () => {
+  test("destroy the hook if the server removes a parked element", () => {
     const hook = '<b id="b" phx-hook="Hook"></b>';
     start(`<div id="a"></div>${hook}`);
     calls = [];
@@ -449,7 +449,7 @@ describe("locked elements", () => {
     expect(find("#b").hasAttribute("data-phx-ref-lock")).toBe(false);
   });
 
-  test("render skipped function components again after the ack", () => {
+  test("render deferred function components again after the ack", () => {
     start("");
     update({
       0: {
@@ -706,11 +706,11 @@ describe("locked elements", () => {
       const ref = lock("#lock");
       const query = jest.spyOn(document, "querySelector");
       const walk = jest.spyOn(view.rendered, "reachableCIDs");
-      // the update for the button is skipped, so all components are checked
+      // the update for the button is deferred, so all components are checked
       update({ 1: "1" });
       expect(query).not.toHaveBeenCalled();
       ack(ref);
-      // without skipped updates, the rendered tree is not searched
+      // without deferred updates, the rendered tree is not searched
       update({ 0: { k: { kc: 0 } } });
       expect(pushed).toEqual([cids]);
       expect(query).not.toHaveBeenCalled();

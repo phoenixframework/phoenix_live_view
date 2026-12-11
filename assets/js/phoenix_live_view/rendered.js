@@ -51,7 +51,7 @@ export default class Rendered {
     // Running count of roots emitted in full and pending stream operations emitted.
     // Each ancestor compares two readings taken during its own render, so the
     // counter can keep increasing across siblings, components and later renders.
-    this.requiredRenderCount = 0;
+    this.emitCount = 0;
     this.bufferClass = bufferClass;
     // The first merge is the join: everything is new, nothing is a change.
     this.initialMerge = true;
@@ -104,12 +104,12 @@ export default class Rendered {
   }
 
   /**
-   * Must be called after the HTML was applied to the page. Everything in `skipped` is
+   * Must be called after the HTML was applied to the page. Everything in `deferred` is
    * rendered again the next time, because it is part of a locked element.
    */
-  acknowledge(skipped) {
+  acknowledge(deferred) {
     this.emitted.forEach((id) => {
-      if (!skipped.has(id)) this.applied.add(id);
+      if (!deferred.has(id)) this.applied.add(id);
     });
     this.emitted.clear();
   }
@@ -440,7 +440,7 @@ export default class Rendered {
       rendered.magicId = this.nextMagicID();
     }
 
-    const requiredBefore = this.requiredRenderCount;
+    const emitCountBefore = this.emitCount;
     this.dynamicsToBuffer(rendered, statics, templates, output);
 
     // For example, an unchanged component can contain a stream with a queued
@@ -449,15 +449,14 @@ export default class Rendered {
     if (isRoot) {
       const { magicId } = rendered;
       const skip =
-        this.applied.has(magicId) &&
-        this.requiredRenderCount === requiredBefore;
+        this.applied.has(magicId) && this.emitCount === emitCountBefore;
       const attrs = { [PHX_MAGIC_ID]: magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
       } else {
         this.applied.delete(magicId);
         this.emitted.add(magicId);
-        this.requiredRenderCount++;
+        this.emitCount++;
       }
       output.buffer.endRoot(attrs, skip);
     }
@@ -522,7 +521,7 @@ export default class Rendered {
       const [next] = this.streams.get(rendered.streamRef);
       output.streams.add(next.stream);
       entries = next.entries;
-      this.requiredRenderCount++;
+      this.emitCount++;
     }
 
     // Entries are not bracketed by enter/exit, so they are opened explicitly

@@ -1094,8 +1094,8 @@ export default class LiveSocket {
     // An explicit loading selector can lock an element in another view. If
     // that view parked the element, it still carries the issuing view's ref.
     const visit = (view: View) => {
-      if (!view.hidden.isConnected && view.hidden.hasChildNodes()) {
-        DOM.all(view.hidden, selector, (el) => elements.push(el));
+      if (!view.parked.isConnected && view.parked.hasChildNodes()) {
+        DOM.all(view.parked, selector, (el) => elements.push(el));
       }
       view.eachChild(visit);
     };

@@ -110,10 +110,10 @@ export default class View {
   // A move into a locked subtree removes the node from its old position
   // immediately. Keep the original here so a later patch can reuse its hook,
   // input state and any lock of its own.
-  readonly hidden = document.createElement("div");
+  readonly parked = document.createElement("div");
   // whether there are updates for locked elements that are not on the page
-  private hasSkipped = false;
-  // Set on release when a lock had skipped content, or after a patch consumes
+  private hasDeferred = false;
+  // Set on release when a lock had deferred content, or after a patch consumes
   // a stream operation and there is another operation ready for the same ref.
   private needsPatch = false;
   private childJoins: number;
@@ -522,8 +522,8 @@ export default class View {
       );
       const [html, streams] = this.renderContainer("join");
       this.dropPendingRefs();
-      this.hidden.replaceChildren();
-      this.hasSkipped = this.needsPatch = false;
+      this.parked.replaceChildren();
+      this.hasDeferred = this.needsPatch = false;
       this.joinCount++;
       this.joinAttempts = 0;
 
@@ -790,7 +790,7 @@ export default class View {
     const destroyedCIDs: Array<number> = [];
     elements.forEach((parent) => {
       [parent, ...DOM.all(parent, `[${PHX_MAGIC_ID}]`)]
-        .filter((el) => !el.isConnected && !this.hidden.contains(el))
+        .filter((el) => !el.isConnected && !this.parked.contains(el))
         .forEach((el) => this.rendered!.revoke(el.getAttribute(PHX_MAGIC_ID)));
       const components = DOM.all(
         parent,
@@ -1002,11 +1002,11 @@ export default class View {
     }
 
     this.rendered!.mergeDiff(diff);
-    const { needsPatch, hasSkipped: hadSkipped } = this;
+    const { needsPatch, hasDeferred: hadDeferred } = this;
     let phxChildrenAdded = false;
     const patchAll = () => {
       this.liveSocket.time("full patch complete", () => {
-        this.needsPatch = this.hasSkipped = false;
+        this.needsPatch = this.hasDeferred = false;
         const [html, streams] = this.renderContainer("update");
         const patch = new DOMPatch(this, this.el, html, streams, null);
         if (this.performPatch(patch, true)) phxChildrenAdded = true;
@@ -1019,10 +1019,10 @@ export default class View {
     if (!needsPatch && this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
         const cids = this.rendered!.componentCIDs(diff);
-        if (this.hasSkipped) {
+        if (this.hasDeferred) {
           cids
             .filter((cid) => !DOM.findComponent(this.id, cid))
-            .forEach((cid) => this.skipComponent(cid));
+            .forEach((cid) => this.deferComponent(cid));
         }
         DOM.findExistingParentCIDs(this.id, cids).forEach((parentCID) => {
           if (
@@ -1038,13 +1038,13 @@ export default class View {
     } else if (!isEmpty(diff)) {
       patchAll();
     }
-    // An empty reply can still release skipped content. Each full patch clears
+    // An empty reply can still release deferred content. Each full patch clears
     // needsPatch. To request another stream pass it must consume a queue head;
-    // encountering a still-locked subtree only sets hasSkipped.
+    // encountering a still-locked subtree only sets hasDeferred.
     while (this.needsPatch) patchAll();
     // The server can remove components before they are on the page. A patch that removes
-    // their locked element skips nothing, so the previous state counts too.
-    if (needsPatch || hadSkipped || this.hasSkipped) {
+    // their locked element defers nothing, so the previous state counts too.
+    if (needsPatch || hadDeferred || this.hasDeferred) {
       this.maybePushComponentsDestroyed(this.rendered!.allCIDs(), true);
     }
 
@@ -1068,8 +1068,8 @@ export default class View {
     if (isEmpty(diff)) return false;
     const lock = this.closestLock(DOM.getComponent(this.id, cid).parentElement);
     if (lock) {
-      this.markSkipped(lock);
-      this.skipComponent(cid);
+      this.markDeferred(lock);
+      this.deferComponent(cid);
       return false;
     }
     const { buffer: html, streams } = this.rendered!.componentToString(cid);
@@ -1080,7 +1080,7 @@ export default class View {
 
   // The component is not on the page, or only in a locked element. The next diff can
   // replace stream items, so they must be rendered once to be added to the buffer.
-  private skipComponent(cid) {
+  private deferComponent(cid) {
     this.rendered!.componentToString(cid);
     this.rendered!.discard();
   }
@@ -1100,18 +1100,18 @@ export default class View {
 
   /** Whether the element keeps its content until an ack. */
   isFrozen(el: Element): boolean {
-    return this.hidden.contains(el) || this.closestLock(el) !== null;
+    return this.parked.contains(el) || this.closestLock(el) !== null;
   }
 
   /** Must be called if an update was not applied to a locked element. */
-  markSkipped(lock: Element) {
-    this.hasSkipped = true;
+  markDeferred(lock: Element) {
+    this.hasDeferred = true;
     // another view can release the lock
     DOM.putPrivate(lock, PHX_REF_LOCK, this);
   }
 
-  acknowledgePatch(skippedIDs: Set<string>, streams: any[]) {
-    this.rendered?.acknowledge(skippedIDs);
+  acknowledgePatch(deferredIDs: Set<string>, streams: any[]) {
+    this.rendered?.acknowledge(deferredIDs);
     streams.forEach(([ref]) => {
       if (this.rendered?.acknowledgeStream(ref)) this.needsPatch = true;
     });
@@ -1670,7 +1670,7 @@ export default class View {
     });
   }
 
-  // Clear the locks first so the reply diff and previously skipped content
+  // Clear the locks first so the reply diff and previously deferred content
   // reach the page together. An affected view may have no reply diff of its
   // own. Give it a patch before notifying listeners that the lock is gone.
   undoRefs(
@@ -2866,28 +2866,28 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Components that are not on the page. With `pending`, the server can have content that
-  // is not on the page yet, such as updates for locked elements. Components in that
-  // content are not missing. Without it, we don't need to search the rendered tree.
-  private missingComponents(cids: number[], pending: boolean): number[] {
+  // Components that are not on the page. With `deferred`, there can be updates for locked
+  // elements that are not on the page yet. Components in them are not missing. Without
+  // it, we don't need to search the rendered tree.
+  private missingComponents(cids: number[], deferred: boolean): number[] {
     if (cids.length === 0) return cids;
     // one query for all components instead of one for each
     const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
     const shown = new Set(
-      [document, this.hidden]
+      [document, this.parked]
         .flatMap((root) => DOM.all(root, selector))
         .map((el) => this.componentID(el)),
     );
     const missing = cids.filter((cid) => !shown.has(cid));
-    if (missing.length === 0 || !pending) return missing;
+    if (missing.length === 0 || !deferred) return missing;
     const reachable = this.rendered!.reachableCIDs();
     return missing.filter((cid) => !reachable.has(cid));
   }
 
-  maybePushComponentsDestroyed(destroyedCIDs, pending = this.hasSkipped) {
+  maybePushComponentsDestroyed(destroyedCIDs, deferred = this.hasDeferred) {
     let willDestroyCIDs = this.missingComponents(
       destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
-      pending,
+      deferred,
     );
 
     const onError = (result, cids) => {
@@ -2931,7 +2931,7 @@ export default class View {
             // is gone, so we skip the cid and let the later message decide (#4543).
             let completelyDestroyCIDs = this.missingComponents(
               takeLatest(),
-              this.hasSkipped,
+              this.hasDeferred,
             );
 
             if (completelyDestroyCIDs.length > 0) {
