@@ -368,6 +368,11 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       context.mode == :preserve ->
         {:inline, concat(["<%#{opt} ", text, " %>"])}
 
+      # A trailing backslash would escape the closing brace. Keep the comment
+      # in place so a second pass cannot migrate the expression either.
+      context.migrate and opt == ~c"=" and String.ends_with?(text, "\\") ->
+        {:inline, concat(["<%= ", text, " %>"])}
+
       context.migrate and opt == ~c"=" and safe_to_migrate?(text, 0) ->
         to_algebra({:body_expr, text, meta}, context)
 
@@ -689,8 +694,6 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp safe_to_migrate?("{" <> rest, acc), do: safe_to_migrate?(rest, acc + 1)
   defp safe_to_migrate?("}" <> _rest, 0), do: false
   defp safe_to_migrate?("}" <> rest, acc), do: safe_to_migrate?(rest, acc - 1)
-  # A trailing backslash would escape the closing brace we append.
-  defp safe_to_migrate?("\\", _acc), do: false
   defp safe_to_migrate?(<<_::utf8, rest::binary>>, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?(<<>>, acc), do: acc == 0
 end

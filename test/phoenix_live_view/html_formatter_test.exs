@@ -33,7 +33,7 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
   end
 
   test "does not migrate a trailing backslash that would escape the closing brace" do
-    assert_formatter_output("<%=#\\%>", "<%= # \\ %>\n", migrate_eex_to_curly_interpolation: true)
+    assert_formatter_output("<%=#\\%>", "<%= #\\ %>\n", migrate_eex_to_curly_interpolation: true)
   end
 
   test "keeps comments that balance braces in place" do
@@ -86,6 +86,12 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_output(
       "<div>\n\n<!-- <%= @a %> -->\n\n</div>",
       "<div>\n  <!-- <%= @a %> -->\n</div>\n"
+    )
+  end
+
+  test "does not move a trailing backslash comment and migrate on a second pass" do
+    assert_formatter_doesnt_change("<%= foo # x \\ %>\n",
+      migrate_eex_to_curly_interpolation: true
     )
   end
 
