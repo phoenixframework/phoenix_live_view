@@ -1,6 +1,6 @@
 {
   "name": "phoenix_live_view",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "description": "The Phoenix LiveView JavaScript client.",
   "license": "MIT",
   "module": "./priv/static/phoenix_live_view.esm.js",

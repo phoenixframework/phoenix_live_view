@@ -112,6 +112,14 @@ generated user module:
          if valid_password?(changeset.data, password) do
     ```
 
+## 1.0.22 (2026-12-14)
+
+### Security fixes
+
+* [CVE-2026-147458](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-2q9v-377w-w77r): Fix LiveView joins accepting a static token in place of the session token, and the other way around
+* [CVE-2026-144882](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-f9gv-6744-g3xg): Fix LiveView joins accepting a client-provided `sticky` flag, which kept a non-sticky LiveView running after navigation
+* [CVE-2026-134907](https://cna.erlef.org/cves/CVE-2026-134907.html): Fix quadratic time and unbounded memory use when a client registers many upload entries
+
 ## 1.0.21 (2026-12-09)
 
 ### Security fixes
