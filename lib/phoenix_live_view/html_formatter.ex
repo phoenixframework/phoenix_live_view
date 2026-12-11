@@ -492,14 +492,14 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     reduce_html_comments(rest, acc)
   end
 
-  # Comment start - begin accumulating comment content
+  # A text token may contain complete comments before the open one.
   defp reduce_html_comments(
-         [{:text, text, %{context: [:comment_start]} = meta} | rest],
+         [{:text, text, %{comment_location: location}} | rest],
          acc
        ) do
     collect_comment(
       rest,
-      [{:text, Tokenizer.trim_leading(text), meta.comment_location}],
+      [{:text, Tokenizer.trim_leading(text), location}],
       acc
     )
   end
@@ -509,9 +509,10 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     reduce_html_comments(rest, [node | acc])
   end
 
-  # Collect comment content until we hit comment_end
+  # A single text token can close one comment and open the next. Keep
+  # collecting until the token ends outside a comment so EEx stays intact.
   defp collect_comment(
-         [{:text, text, %{context: [:comment_end | _rest]}} | rest],
+         [{:text, text, %{context: [:comment_end]}} | rest],
          comment_buffer,
          acc
        ) do

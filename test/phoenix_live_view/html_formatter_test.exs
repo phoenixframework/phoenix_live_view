@@ -2415,6 +2415,19 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "preserves EEx in adjacent HTML comments while migrating expressions outside" do
+    for comments <- [
+          "<!-- <%= a %> --><!-- <%= b %> -->",
+          "<!-- plain --><!-- <%= b %> -->",
+          "<!-- <%= a %> -->\n<!-- plain -->\n<!-- <%= b %> -->",
+          "<!-- <%= a %> --><!-- <%= b %> --><!-- <%= c %> -->"
+        ] do
+      assert_formatter_output(comments <> "\n<%= outside %>", comments <> "\n{outside}\n",
+        migrate_eex_to_curly_interpolation: true
+      )
+    end
+  end
+
   test "handle multiple HTML comments with EEx vars" do
     assert_formatter_doesnt_change("""
     <!--

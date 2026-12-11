@@ -156,7 +156,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     state = Tokenizer.init(indentation, file, source, tag_handler)
 
     case Tokenizer.tokenize(text, meta, tokens, cont, state) do
-      {[{:text, text, %{context: [:comment_start]} = meta} | rest],
+      {[{:text, text, %{context: [:comment_start | _]} = meta} | rest],
        {:comment, line, column} = opening} ->
         location = %{file: file, line: line, column: column}
         {[{:text, text, Map.put(meta, :comment_location, location)} | rest], opening}
