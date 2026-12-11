@@ -169,6 +169,10 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
           ""
         end
 
+      # Preserved text already includes its leading whitespace.
+      text_preserve?(next_node) and text_starts_with_space?(next_node) ->
+        ""
+
       # If we have a block followed by anything that is not a tag,
       # we force a break.
       tag_block?(prev_node) and not tag?(next_node) ->
