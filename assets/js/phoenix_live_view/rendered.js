@@ -104,12 +104,13 @@ export default class Rendered {
   }
 
   /**
-   * Must be called after the HTML was applied to the page. Everything in `deferred` is
-   * rendered again the next time, because it is part of a locked element.
+   * Must be called after the HTML was applied to the page. `unapplied` has the magic IDs
+   * that are not on the page, for example because they are part of a locked element.
+   * They are rendered again the next time.
    */
-  acknowledge(deferred) {
+  acknowledge(unapplied) {
     this.emitted.forEach((id) => {
-      if (!deferred.has(id)) this.applied.add(id);
+      if (!unapplied.has(id)) this.applied.add(id);
     });
     this.emitted.clear();
   }

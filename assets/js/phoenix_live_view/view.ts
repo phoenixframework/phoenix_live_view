@@ -732,6 +732,12 @@ export default class View {
     const privateHookAttr = `data-phx-${PHX_HOOK}`;
 
     patch.beforeUpdated((fromEl, toEl) => {
+      // The element stays, but it shows another root from now on. For the old root, this
+      // is the same as if the element was removed.
+      const magicID = fromEl.getAttribute(PHX_MAGIC_ID);
+      if (magicID && magicID !== toEl.getAttribute(PHX_MAGIC_ID)) {
+        this.rendered!.revoke(magicID);
+      }
       const hook = this.triggerBeforeUpdateHook(fromEl, toEl);
       if (hook) {
         if (
@@ -1110,8 +1116,8 @@ export default class View {
     DOM.putPrivate(lock, PHX_REF_LOCK, this);
   }
 
-  acknowledgePatch(deferredIDs: Set<string>, streams: any[]) {
-    this.rendered?.acknowledge(deferredIDs);
+  acknowledgePatch(unappliedIDs: Set<string>, streams: any[]) {
+    this.rendered?.acknowledge(unappliedIDs);
     streams.forEach(([ref]) => {
       if (this.rendered?.acknowledgeStream(ref)) this.needsPatch = true;
     });
