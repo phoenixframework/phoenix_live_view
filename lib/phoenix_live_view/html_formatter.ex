@@ -321,6 +321,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
           tag_handler: Phoenix.LiveView.HTMLEngine,
           file: "nofile",
           skip_macro_components: true,
+          preserve_eex_escapes: true,
           prune_text_after_slots: false,
           process_buffer: &process_buffer/1
         )

@@ -45,6 +45,11 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "preserves escaped EEx delimiters in HTML comments" do
+    assert_formatter_doesnt_change("<!--<%%%-->\n")
+    assert_formatter_doesnt_change("<!--<%% <%= @value %> <%%-->\n")
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
