@@ -2525,6 +2525,36 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "keeps text next to an inline tag when a comment follows" do
+    assert_formatter_doesnt_change("<i>y</i>w<!-- c -->\n")
+    assert_formatter_doesnt_change("<div>\n</div>w<!-- c -->\n")
+  end
+
+  test "indents text and comments independently while preserving EEx" do
+    assert_formatter_output(
+      "<div>\n<div>\n<!-- a -->\ntext\n<!-- <%= @b %> -->\n</div>\n</div>",
+      """
+      <div>
+        <div>
+          <!-- a -->
+          text
+          <!-- <%= @b %> -->
+        </div>
+      </div>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "reports the opening of the interrupted comment after a complete comment" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("<%= if @a do %><!-- <%= @a %> --><!-- <% end %> -->", [])
+      end
+
+    assert {error.line, error.column} == {1, 34}
+  end
+
   test "preserves EEx in adjacent HTML comments while migrating expressions outside" do
     for comments <- [
           "<!-- <%= a %> --><!-- <%= b %> -->",

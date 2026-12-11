@@ -143,6 +143,15 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   end
 
   defp handle_text("<!--" <> rest, line, column, buffer, acc, state) do
+    # The formatter needs separate nodes for the surrounding text and each
+    # comment, even when one EEx text chunk spans several comments.
+    {buffer, acc} =
+      if state[:split_comments] do
+        {[], text_to_acc(buffer, acc, line, column, state.context)}
+      else
+        {buffer, acc}
+      end
+
     state = update_in(state.context, &[:comment_start | &1])
 
     handle_comment(
@@ -274,8 +283,13 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   defp handle_comment(rest, line, column, buffer, acc, state, opening) do
     case handle_comment(rest, line, column, buffer, state) do
       {:text, rest, line, column, buffer} ->
-        state = update_in(state.context, &[:comment_end | &1])
-        handle_text(rest, line, column, buffer, acc, state)
+        if state[:split_comments] do
+          acc = text_to_acc(buffer, acc, line, column, [:comment_end | state.context])
+          handle_text(rest, line, column, [], acc, %{state | context: []})
+        else
+          state = update_in(state.context, &[:comment_end | &1])
+          handle_text(rest, line, column, buffer, acc, state)
+        end
 
       {:ok, line_end, column_end, buffer} ->
         acc = text_to_acc(buffer, acc, line_end, column_end, state.context)

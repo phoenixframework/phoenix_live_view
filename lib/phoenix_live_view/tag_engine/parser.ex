@@ -112,6 +112,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     file = Keyword.get(opts, :file, "nofile")
     indentation = Keyword.get(opts, :indentation, 0)
     trim_eex = Keyword.get(opts, :trim_eex, true)
+    split_comments = Keyword.get(opts, :split_comments, false)
     strip_eex_comments = Keyword.get(opts, :strip_eex_comments, false)
     tag_handler = Keyword.fetch!(opts, :tag_handler)
 
@@ -137,6 +138,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
           file: file,
           indentation: indentation,
           trim_eex: trim_eex,
+          split_comments: split_comments,
           strip_eex_comments: strip_eex_comments,
           tag_handler: tag_handler
         })
@@ -149,14 +151,18 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
   defp do_tokenize({:text, text, meta}, {tokens, cont}, source, %{
          file: file,
          indentation: indentation,
-         tag_handler: tag_handler
+         tag_handler: tag_handler,
+         split_comments: split_comments
        }) do
     text = List.to_string(text)
     meta = [line: meta.line, column: meta.column]
-    state = Tokenizer.init(indentation, file, source, tag_handler)
+
+    state =
+      Tokenizer.init(indentation, file, source, tag_handler)
+      |> Map.put(:split_comments, split_comments)
 
     case Tokenizer.tokenize(text, meta, tokens, cont, state) do
-      {[{:text, text, %{context: [:comment_start | _]} = meta} | rest],
+      {[{:text, text, %{context: [:comment_start]} = meta} | rest],
        {{:comment, line, column}, _} = opening} ->
         location = %{file: file, line: line, column: column}
         {[{:text, text, Map.put(meta, :comment_location, location)} | rest], opening}

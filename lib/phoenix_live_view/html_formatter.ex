@@ -324,6 +324,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
           file: Keyword.get(opts, :file, "nofile"),
           skip_macro_components: true,
           trim_leading: &Tokenizer.trim_leading/1,
+          split_comments: true,
           prune_text_after_slots: false,
           process_buffer: &process_buffer/1
         )
@@ -427,15 +428,6 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     end
   end
 
-  defp leading_whitespace(text) do
-    binary_part(text, 0, byte_size(text) - byte_size(Tokenizer.trim_leading(text)))
-  end
-
-  defp trailing_whitespace(text) do
-    offset = byte_size(Tokenizer.trim_trailing(text))
-    binary_part(text, offset, byte_size(text) - offset)
-  end
-
   # Tree transformation - augments Parser output with formatter metadata
   defp transform_tree(nodes, source, newlines, opts) do
     state = %{source: {source, newlines}, opts: opts, tag_formatters: opts[:tag_formatters]}
@@ -452,62 +444,20 @@ defmodule Phoenix.LiveView.HTMLFormatter do
   # Group text nodes with :comment_start/:comment_end context into {:html_comment, block}
   defp reduce_html_comments([], acc), do: Enum.reverse(acc)
 
-  # Single node that is both comment start and end
+  # With split_comments, a complete comment occupies one token unless
+  # interrupted by EEx. Keep each comment in preserve mode independently.
   defp reduce_html_comments(
          [{:text, text, %{context: [:comment_start, :comment_end]}} | rest],
          acc
        ) do
-    # Split leading/trailing whitespace into separate text nodes when they
-    # contain intentional blank lines (2+ newlines). This lets the normal
-    # blank line handling in block_to_algebra produce clean empty lines
-    # without trailing whitespace.
-    leading = leading_whitespace(text)
-    leading_newlines = count_newlines_before_text(leading)
-
-    acc =
-      if acc != [] and leading_newlines > 1 do
-        meta = %{
-          newlines_before_text: leading_newlines,
-          newlines_after_text: count_newlines_after_text(leading)
-        }
-
-        [{:text, leading, meta} | acc]
-      else
-        acc
-      end
-
-    comment_meta = %{newlines_before_text: 0, newlines_after_text: 0}
-    comment = {:html_comment, [{:text, Tokenizer.trim(text), comment_meta}]}
-    acc = [comment | acc]
-
-    trailing = trailing_whitespace(text)
-    trailing_newlines = count_newlines_before_text(trailing)
-
-    acc =
-      if rest != [] and trailing_newlines > 1 do
-        meta = %{
-          newlines_before_text: trailing_newlines,
-          newlines_after_text: count_newlines_after_text(trailing)
-        }
-
-        [{:text, trailing, meta} | acc]
-      else
-        acc
-      end
-
-    reduce_html_comments(rest, acc)
+    reduce_html_comments(rest, [{:html_comment, [{:text, text, %{}}]} | acc])
   end
 
-  # A text token may contain complete comments before the open one.
   defp reduce_html_comments(
          [{:text, text, %{comment_location: location}} | rest],
          acc
        ) do
-    collect_comment(
-      rest,
-      [{:text, Tokenizer.trim_leading(text), location}],
-      acc
-    )
+    collect_comment(rest, [{:text, text, %{}}], acc, location)
   end
 
   # Regular node - pass through
@@ -515,36 +465,26 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     reduce_html_comments(rest, [node | acc])
   end
 
-  # A single text token can close one comment and open the next. Keep
-  # collecting until the token ends outside a comment so EEx stays intact.
   defp collect_comment(
          [{:text, text, %{context: [:comment_end]}} | rest],
          comment_buffer,
-         acc
+         acc,
+         _location
        ) do
-    meta = %{
-      newlines_before_text: count_newlines_before_text(text),
-      newlines_after_text: count_newlines_after_text(text)
-    }
-
-    end_text = {:text, Tokenizer.trim_trailing(text), meta}
-    block = Enum.reverse([end_text | comment_buffer])
-    comment = {:html_comment, block}
-    reduce_html_comments(rest, [comment | acc])
+    block = Enum.reverse([{:text, text, %{}} | comment_buffer])
+    reduce_html_comments(rest, [{:html_comment, block} | acc])
   end
 
-  defp collect_comment([], comment_buffer, _acc) do
-    {:text, _, meta} = List.last(comment_buffer)
-
+  defp collect_comment([], _comment_buffer, _acc, location) do
     raise ParseError,
-      file: meta.file,
-      line: meta.line,
-      column: meta.column,
+      file: location.file,
+      line: location.line,
+      column: location.column,
       description: "expected closing `-->` for comment in the same EEx block"
   end
 
-  defp collect_comment([node | rest], comment_buffer, acc) do
-    collect_comment(rest, [node | comment_buffer], acc)
+  defp collect_comment([node | rest], comment_buffer, acc, location) do
+    collect_comment(rest, [node | comment_buffer], acc, location)
   end
 
   # Handle block tags - add mode and recursively augment children

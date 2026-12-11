@@ -140,6 +140,9 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
             # Therefore, this checks whether the previous or next token is not text
             # and, if it is text, whether it contains whitespace.
             cond do
+              match?({:html_comment, _}, prev_node) and match?({:html_comment, _}, next_node) ->
+                concat([prev_doc, next_doc])
+
               # Preserved text already includes the separator, even across a block boundary.
               text_preserve?(prev_node) or text_preserve?(next_node) ->
                 concat([prev_doc, next_doc])
