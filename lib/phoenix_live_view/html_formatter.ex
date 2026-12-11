@@ -409,7 +409,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     rescue
       _ -> counter
     else
-      char when char in [?\s, ?\t] -> count_newlines_until_text(binary, counter, pos + inc, inc)
+      char when char in [?\s, ?\t, ?\r, ?\f] -> count_newlines_until_text(binary, counter, pos + inc, inc)
       ?\n -> count_newlines_until_text(binary, counter + 1, pos + inc, inc)
       _ -> counter
     end
@@ -493,7 +493,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
        ) do
     collect_comment(
       rest,
-      [{:text, Tokenizer.trim_leading(text), Map.delete(meta, :context)}],
+      [{:text, Tokenizer.trim_leading(text), Map.take(meta, [:line_end, :column_end])}],
       acc
     )
   end

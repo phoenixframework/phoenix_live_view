@@ -76,6 +76,19 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_output("<div> x</div><!---->", "<div>x</div>\n<!---->\n")
   end
 
+  test "keeps blank lines between nodes with CRLF line endings" do
+    assert_formatter_output("<p>x</p>\r\n\r\n<p>y</p>\r\n", "<p>x</p>\n\n<p>y</p>\n")
+  end
+
+  test "ignores blank lines at the edges of a block containing a comment with EEx" do
+    assert_formatter_output("\n\n<!-- <%= @a %> -->", "<!-- <%= @a %> -->\n")
+
+    assert_formatter_output(
+      "<div>\n\n<!-- <%= @a %> -->\n\n</div>",
+      "<div>\n  <!-- <%= @a %> -->\n</div>\n"
+    )
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
