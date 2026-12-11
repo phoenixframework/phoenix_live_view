@@ -502,10 +502,10 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   # Comment start - begin accumulating comment content
   defp reduce_html_comments(
-         [{:text, text, %{context: [:comment_start]}} | rest],
+         [{:text, text, %{context: [:comment_start]} = meta} | rest],
          acc
        ) do
-    collect_comment(rest, [{:text, String.trim_leading(text), %{}}], acc)
+    collect_comment(rest, [{:text, String.trim_leading(text), Map.delete(meta, :context)}], acc)
   end
 
   # Regular node - pass through
@@ -528,6 +528,16 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     block = Enum.reverse([end_text | comment_buffer])
     comment = {:html_comment, block}
     reduce_html_comments(rest, [comment | acc])
+  end
+
+  defp collect_comment([], comment_buffer, _acc) do
+    {:text, _, meta} = List.last(comment_buffer)
+
+    raise ParseError,
+      file: "nofile",
+      line: meta.line_end,
+      column: meta.column_end,
+      description: "expected closing `-->` for comment in the same EEx block"
   end
 
   defp collect_comment([node | rest], comment_buffer, acc) do

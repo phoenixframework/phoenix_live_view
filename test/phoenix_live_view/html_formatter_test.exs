@@ -54,6 +54,20 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_output("<%\nend do%><%end%>", "<%\nend do %>\n<% end %>\n")
   end
 
+  test "reports malformed EEx and HTML comments as parse errors" do
+    for {input, message} <- [
+          {"<%", ~r/expected closing/},
+          {"<!--<%\n%>d", ~r/1:1: expected closing .* for comment/},
+          {"<%do%>", ~r/without closing EEx block/},
+          {"<%if true do%><%else%>", ~r/without closing EEx block/},
+          {"<!--<%do%>--><%end%>", ~r/expected closing .* for comment/}
+        ] do
+      assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, message, fn ->
+        HTMLFormatter.format(input, [])
+      end
+    end
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,

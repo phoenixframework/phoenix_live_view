@@ -118,7 +118,7 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
       {:text, braces} -> handle_text(text, line, column, [], tokens, %{state | braces: braces})
       :style -> handle_style(text, line, column, [], tokens, state)
       :script -> handle_script(text, line, column, [], tokens, state)
-      {:comment, _, _} -> handle_comment(text, line, column, [], tokens, state)
+      {:comment, _, _} = opening -> handle_comment(text, line, column, [], tokens, state, opening)
     end
   end
 
@@ -142,7 +142,16 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
 
   defp handle_text("<!--" <> rest, line, column, buffer, acc, state) do
     state = update_in(state.context, &[:comment_start | &1])
-    handle_comment(rest, line, column + 4, ["<!--" | buffer], acc, state)
+
+    handle_comment(
+      rest,
+      line,
+      column + 4,
+      ["<!--" | buffer],
+      acc,
+      state,
+      {:comment, line, column}
+    )
   end
 
   defp handle_text("</" <> rest, line, column, buffer, acc, state) do
@@ -260,7 +269,7 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
 
   ## handle_comment
 
-  defp handle_comment(rest, line, column, buffer, acc, state) do
+  defp handle_comment(rest, line, column, buffer, acc, state, opening) do
     case handle_comment(rest, line, column, buffer, state) do
       {:text, rest, line, column, buffer} ->
         state = update_in(state.context, &[:comment_end | &1])
@@ -268,8 +277,7 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
 
       {:ok, line_end, column_end, buffer} ->
         acc = text_to_acc(buffer, acc, line_end, column_end, state.context)
-        # We do column - 4 to point to the opening <!--
-        ok(acc, {:comment, line, column - 4})
+        ok(acc, opening)
     end
   end
 

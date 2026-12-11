@@ -115,7 +115,12 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     preserve_eex_escapes = Keyword.get(opts, :preserve_eex_escapes, false)
     strip_eex_comments = Keyword.get(opts, :strip_eex_comments, false)
     tag_handler = Keyword.fetch!(opts, :tag_handler)
-    {:ok, eex_nodes} = EEx.tokenize(source, opts)
+
+    eex_nodes =
+      case EEx.tokenize(source, opts) do
+        {:ok, nodes} -> nodes
+        {:error, message, meta} -> throw_syntax_error!(message, meta)
+      end
 
     {tokens, cont} =
       Enum.reduce(
@@ -285,6 +290,11 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     {:ok, %__MODULE__{nodes: Enum.reverse(buffer), directives: state.directives}}
   end
 
+  defp to_tree([], _buffer, [block | _], _state) when elem(block, 0) == :eex_block do
+    meta = elem(block, 2)
+    {:error, meta.line, meta.column, "end of template reached without closing EEx block"}
+  end
+
   defp to_tree(
          [],
          _buffer,
@@ -297,7 +307,12 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
 
   defp to_tree([{:text, text, meta} | tokens], buffer, stack, state) do
     # Preserve context for HTML comment handling in formatter
-    text_meta = Map.take(meta, [:context])
+    text_meta =
+      case meta do
+        %{context: [:comment_start]} -> Map.take(meta, [:context, :line_end, :column_end])
+        _ -> Map.take(meta, [:context])
+      end
+
     buffer = process_buffer([{:text, text, text_meta} | buffer], state)
     to_tree(tokens, buffer, stack, state)
   end
