@@ -1002,7 +1002,7 @@ export default class View {
     }
 
     this.rendered!.mergeDiff(diff);
-    const { needsPatch } = this;
+    const { needsPatch, hasSkipped: hadSkipped } = this;
     let phxChildrenAdded = false;
     const patchAll = () => {
       this.liveSocket.time("full patch complete", () => {
@@ -1042,9 +1042,10 @@ export default class View {
     // needsPatch. To request another stream pass it must consume a queue head;
     // encountering a still-locked subtree only sets hasSkipped.
     while (this.needsPatch) patchAll();
-    if (needsPatch || this.hasSkipped) {
-      // the server can remove components before they are on the page
-      this.maybePushComponentsDestroyed(this.rendered!.allCIDs());
+    // The server can remove components before they are on the page. A patch that removes
+    // their locked element skips nothing, so the previous state counts too.
+    if (needsPatch || hadSkipped || this.hasSkipped) {
+      this.maybePushComponentsDestroyed(this.rendered!.allCIDs(), true);
     }
 
     this.liveSocket.dispatchEvents(events);
@@ -2865,22 +2866,28 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Components that are not on the page, and that the server didn't move into a locked
-  // element either.
-  private missingComponents(cids: number[]): number[] {
-    const missing = cids.filter(
-      (cid) =>
-        !DOM.findComponent(this.id, cid) &&
-        !DOM.findComponent(this.id, cid, this.hidden),
+  // Components that are not on the page. With `pending`, the server can have content that
+  // is not on the page yet, such as updates for locked elements. Components in that
+  // content are not missing. Without it, we don't need to search the rendered tree.
+  private missingComponents(cids: number[], pending: boolean): number[] {
+    if (cids.length === 0) return cids;
+    // one query for all components instead of one for each
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const shown = new Set(
+      [document, this.hidden]
+        .flatMap((root) => DOM.all(root, selector))
+        .map((el) => this.componentID(el)),
     );
-    if (missing.length === 0) return missing;
+    const missing = cids.filter((cid) => !shown.has(cid));
+    if (missing.length === 0 || !pending) return missing;
     const reachable = this.rendered!.reachableCIDs();
     return missing.filter((cid) => !reachable.has(cid));
   }
 
-  maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = this.missingComponents(destroyedCIDs).filter(
-      (cid) => !this.rendered!.isReported(cid),
+  maybePushComponentsDestroyed(destroyedCIDs, pending = this.hasSkipped) {
+    let willDestroyCIDs = this.missingComponents(
+      destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
+      pending,
     );
 
     const onError = (result, cids) => {
@@ -2922,7 +2929,10 @@ export default class View {
             // rendered the component in between, and the reply with that render
             // may not have arrived yet. The DOM cannot tell us if the component
             // is gone, so we skip the cid and let the later message decide (#4543).
-            let completelyDestroyCIDs = this.missingComponents(takeLatest());
+            let completelyDestroyCIDs = this.missingComponents(
+              takeLatest(),
+              this.hasSkipped,
+            );
 
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {

@@ -677,6 +677,47 @@ describe("locked elements", () => {
       expect(find("#c")).toBeNull();
     });
 
+    test("report a component that is removed with its locked element", () => {
+      startComponents({
+        0: { 0: "", s: ['<div id="lock">', "</div>"] },
+        s: ["<section>", "</section>"],
+      });
+      lock("#lock");
+      update({ 0: { 0: 1 }, c: { 1: component("c", "0") } });
+      expect(pushed).toEqual([]);
+      update({ 0: "" });
+      expect(find("#lock")).toBeNull();
+      expect(pushed).toEqual([[1]]);
+    });
+
+    test("find the removed components with one query", () => {
+      const cids = Array.from({ length: 20 }, (_, i) => i + 1);
+      startComponents({
+        0: {
+          k: { ...cids.map((cid) => ({ 0: cid })), kc: cids.length },
+          s: ["", ""],
+        },
+        1: "0",
+        c: Object.fromEntries(
+          cids.map((cid) => [cid, component(`c${cid}`, "0")]),
+        ),
+        s: ["", '<button id="lock">', "</button>"],
+      });
+      const ref = lock("#lock");
+      const query = jest.spyOn(document, "querySelector");
+      const walk = jest.spyOn(view.rendered, "reachableCIDs");
+      // the update for the button is skipped, so all components are checked
+      update({ 1: "1" });
+      expect(query).not.toHaveBeenCalled();
+      ack(ref);
+      // without skipped updates, the rendered tree is not searched
+      update({ 0: { k: { kc: 0 } } });
+      expect(pushed).toEqual([cids]);
+      expect(query).not.toHaveBeenCalled();
+      expect(walk).not.toHaveBeenCalled();
+      query.mockRestore();
+    });
+
     test("don't report a component that moves into a lock", () => {
       startComponents({
         0: "",
