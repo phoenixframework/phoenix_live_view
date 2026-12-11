@@ -3,8 +3,9 @@ import LiveSocket from "phoenix_live_view/live_socket";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
 // Rendered remembers the magic IDs of the content that is on the page, to skip it in the
-// next render. It must forget them when the content leaves the page.
-describe("magic IDs of content that left the page", () => {
+// next render. It can't tell when a root is replaced, so it prunes the IDs when their
+// number has doubled.
+describe("magic IDs of roots that don't exist any more", () => {
   let socket: LiveSocket;
   let root: HTMLElement;
   let view: any;
@@ -34,6 +35,10 @@ describe("magic IDs of content that left the page", () => {
     0: { ...diff, s: ['<li id="', '">', "</li>"] },
     s: ['<ul id="items" phx-update="stream">', "</ul>"],
   });
+  const onPage = () =>
+    Array.from(root.querySelectorAll("[data-phx-id]")).map((el) =>
+      el.getAttribute("data-phx-id"),
+    );
 
   test.each<[string, object, (i: number) => object]>([
     [
@@ -62,12 +67,32 @@ describe("magic IDs of content that left the page", () => {
       list(item("a", "0")),
       (i) => ({ 0: item("b", String(i), true) }),
     ],
-  ])("are forgotten if %s", (_name, initial, update) => {
+    [
+      "content in phx-update=ignore gets new statics",
+      {
+        0: name("0", 'class="v0"'),
+        s: ['<div id="ignored" phx-update="ignore">', "</div>"],
+      },
+      (i) => ({ 0: name(String(i), `class="v${i % 2}"`) }),
+    ],
+  ])("are pruned if %s", (_name, initial, update) => {
     view.update(initial, []);
-    for (let i = 1; i <= 10; i++) view.update(update(i), []);
-    const onPage = Array.from(root.querySelectorAll("[data-phx-id]")).map(
-      (el) => el.getAttribute("data-phx-id"),
-    );
-    expect([...view.rendered.applied].sort()).toEqual(onPage.sort());
+    for (let i = 1; i <= 1100; i++) view.update(update(i), []);
+    const applied: Set<string> = view.rendered.applied;
+    expect(applied.size).toBeLessThan(200);
+    // the content on the page can still be skipped
+    onPage().forEach((id) => expect(applied).toContain(id));
+  });
+
+  test("are not searched while there are few", () => {
+    view.update({ 0: "", s: ["", ""] }, []);
+    const query = jest.spyOn(document, "querySelectorAll");
+    for (let i = 1; i <= 100; i++) {
+      view.update({ 0: name(String(i), `id="name" class="v${i % 2}"`) }, []);
+    }
+    expect(
+      query.mock.calls.filter(([selector]) => selector === "[data-phx-id]"),
+    ).toEqual([]);
+    query.mockRestore();
   });
 });

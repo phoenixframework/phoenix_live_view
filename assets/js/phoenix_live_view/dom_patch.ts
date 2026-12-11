@@ -64,8 +64,6 @@ export default class DOMPatch {
   private deferredIDs = new Set<string>();
   // stream operations that delete items in a locked element
   private deferredStreams: any[] = [];
-  // magic IDs of content that the patch left out, so it is not on the page
-  private droppedIDs = new Set<string>();
   // IDs of the stream items that this patch already added or updated
   private handledInserts = new Set<string>();
 
@@ -231,10 +229,6 @@ export default class DOMPatch {
             this.getStreamInsert(el)?.updateOnly &&
             !this.streamComponentRestore[el.id]
           ) {
-            [el, ...DOM.all(el, `[${PHX_MAGIC_ID}]`)].forEach((dropped) => {
-              const magicID = dropped.getAttribute(PHX_MAGIC_ID);
-              if (magicID) this.droppedIDs.add(magicID);
-            });
             return false;
           }
 
@@ -568,7 +562,7 @@ export default class DOMPatch {
     });
 
     view.acknowledgePatch(
-      new Set([...this.deferredIDs, ...this.droppedIDs]),
+      this.deferredIDs,
       // the stream operations that are on the page now
       [...this.streams].filter(
         (stream) =>

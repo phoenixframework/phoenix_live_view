@@ -21,6 +21,9 @@ import { RenderingBuffer } from "./rendered/buffer";
 import { modifyRoot } from "./rendered/modify_root";
 import { logError } from "./diagnostics";
 
+// `applied` is not pruned below this size
+const MIN_PRUNE_SIZE = 1000;
+
 /** @internal */
 export default class Rendered {
   static extract(diff) {
@@ -42,6 +45,8 @@ export default class Rendered {
     // it alone. Only magic IDs confirmed by a patch are eligible for data-phx-skip.
     // Merging a change or removing its DOM node revokes that confirmation.
     this.applied = new Set();
+    // the size of `applied` at which it is pruned the next time, see needsPrune()
+    this.pruneAt = MIN_PRUNE_SIZE;
     // Roots emitted in full by this render. After the patch, acknowledge() adds
     // the ones that reached the DOM to applied. A discarded render confirms none.
     this.emitted = new Set();
@@ -104,13 +109,12 @@ export default class Rendered {
   }
 
   /**
-   * Must be called after the HTML was applied to the page. `unapplied` has the magic IDs
-   * that are not on the page, for example because they are part of a locked element.
-   * They are rendered again the next time.
+   * Must be called after the HTML was applied to the page. Everything in `deferred` is
+   * rendered again the next time, because it is part of a locked element.
    */
-  acknowledge(unapplied) {
+  acknowledge(deferred) {
     this.emitted.forEach((id) => {
-      if (!unapplied.has(id)) this.applied.add(id);
+      if (!deferred.has(id)) this.applied.add(id);
     });
     this.emitted.clear();
   }
@@ -150,6 +154,27 @@ export default class Rendered {
   /** Must be called when an element is removed from the page. */
   revoke(magicId) {
     this.applied.delete(magicId);
+  }
+
+  /**
+   * `applied` can keep magic IDs that no root has any more. If the server replaces a root,
+   * the new root gets a new magic ID. The old one is only revoked if its element is
+   * removed, but an element with an ID is updated in place. The same is true for content
+   * that never reached the page, as in `phx-update="ignore"`.
+   *
+   * Returns true if the set has doubled since it was pruned the last time.
+   */
+  needsPrune() {
+    return this.applied.size > this.pruneAt;
+  }
+
+  /**
+   * Forgets the magic IDs that are not in `onPage`. It is safe to forget one that is still
+   * in use: its root is rendered in full the next time, instead of being skipped.
+   */
+  prune(onPage) {
+    this.applied.forEach((id) => onPage.has(id) || this.applied.delete(id));
+    this.pruneAt = Math.max(MIN_PRUNE_SIZE, this.applied.size * 2);
   }
 
   /**
