@@ -117,8 +117,16 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
 
     eex_nodes =
       case EEx.tokenize(source, opts) do
-        {:ok, nodes} -> nodes
-        {:error, message, meta} -> throw_syntax_error!(message, meta)
+        {:ok, nodes} ->
+          nodes
+
+        {:error, message, meta} ->
+          # EEx already includes a code snippet in its error message.
+          raise Tokenizer.ParseError,
+            file: file,
+            line: meta.line,
+            column: meta.column,
+            description: message
       end
 
     {tokens, cont} =
@@ -146,7 +154,16 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     text = List.to_string(text)
     meta = [line: meta.line, column: meta.column]
     state = Tokenizer.init(indentation, file, source, tag_handler)
-    Tokenizer.tokenize(text, meta, tokens, cont, state)
+
+    case Tokenizer.tokenize(text, meta, tokens, cont, state) do
+      {[{:text, text, %{context: [:comment_start]} = meta} | rest],
+       {:comment, line, column} = opening} ->
+        location = %{file: file, line: line, column: column}
+        {[{:text, text, Map.put(meta, :comment_location, location)} | rest], opening}
+
+      result ->
+        result
+    end
   end
 
   defp do_tokenize({:comment, text, meta}, {tokens, cont}, _contents, opts) do
@@ -295,11 +312,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
 
   defp to_tree([{:text, text, meta} | tokens], buffer, stack, state) do
     # Preserve context for HTML comment handling in formatter
-    text_meta =
-      case meta do
-        %{context: [:comment_start]} -> Map.take(meta, [:context, :line_end, :column_end])
-        _ -> Map.take(meta, [:context])
-      end
+    text_meta = Map.take(meta, [:context, :comment_location])
 
     buffer = process_buffer([{:text, text, text_meta} | buffer], state)
     to_tree(tokens, buffer, stack, state)

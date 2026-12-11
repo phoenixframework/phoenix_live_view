@@ -320,7 +320,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
         source
         |> Parser.parse(
           tag_handler: Phoenix.LiveView.HTMLEngine,
-          file: "nofile",
+          file: Keyword.get(opts, :file, "nofile"),
           skip_macro_components: true,
           trim_leading: &Tokenizer.trim_leading/1,
           prune_text_after_slots: false,
@@ -499,7 +499,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
        ) do
     collect_comment(
       rest,
-      [{:text, Tokenizer.trim_leading(text), Map.take(meta, [:line_end, :column_end])}],
+      [{:text, Tokenizer.trim_leading(text), meta.comment_location}],
       acc
     )
   end
@@ -530,9 +530,9 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     {:text, _, meta} = List.last(comment_buffer)
 
     raise ParseError,
-      file: "nofile",
-      line: meta.line_end,
-      column: meta.column_end,
+      file: meta.file,
+      line: meta.line,
+      column: meta.column,
       description: "expected closing `-->` for comment in the same EEx block"
   end
 

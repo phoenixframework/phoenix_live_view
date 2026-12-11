@@ -2,6 +2,7 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
   use ExUnit.Case, async: true
 
   alias Phoenix.LiveView.HTMLFormatter
+  alias Phoenix.LiveView.TagEngine.Tokenizer.ParseError
 
   defp assert_formatter_output(input, expected, dot_formatter_opts \\ []) do
     dot_formatter_opts =
@@ -47,16 +48,24 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
 
   test "reports malformed EEx and HTML comments as parse errors" do
     for {input, message} <- [
-          {"<%", ~r/expected closing/},
-          {"<!--<%\n%>d", ~r/1:1: expected closing .* for comment/},
-          {"<%do%>", ~r/without closing EEx block/},
-          {"<%if true do%><%else%>", ~r/without closing EEx block/},
-          {"<!--<%do%>--><%end%>", ~r/expected closing .* for comment/}
+          {"<%", "expected closing"},
+          {"<!--<%\n%>d", "1:1: expected closing `-->` for comment"},
+          {"<%do%>", "without closing EEx block"},
+          {"<%if true do%><%else%>", "without closing EEx block"},
+          {"<!--<%do%>--><%end%>", "expected closing `-->` for comment"}
         ] do
-      assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, message, fn ->
-        HTMLFormatter.format(input, [])
-      end
+      error = assert_raise ParseError, fn -> HTMLFormatter.format(input, []) end
+      assert Exception.message(error) =~ message
     end
+  end
+
+  test "locates an interrupted comment at its opening delimiter" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("\n  <!-- <%= if true do %> --><% end %>", file: "page.heex")
+      end
+
+    assert {error.file, error.line, error.column} == {"page.heex", 2, 3}
   end
 
   test "trims only HTML whitespace around text" do
@@ -71,6 +80,7 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_output("<style>/\r</style>", "<style>\n  /\n</style>\n")
     assert_formatter_output("<b> x\n\n\n  </b>", "<b>\n  x\n</b>\n")
     assert_formatter_output("<b>\n x </b>", "<b>\n  x\n</b>\n")
+    assert_formatter_output("<b> x {foo} y\n\n  </b>", "<b>\n  x {foo} y\n</b>\n")
     assert_formatter_output("\n\n<!---->\n\n", "<!---->\n")
     assert_formatter_output("<div></div> {}", "<div></div>\n{}\n")
     assert_formatter_output("<div> x</div><!---->", "<div>x</div>\n<!---->\n")
@@ -96,7 +106,7 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
   end
 
   test "errors on invalid HTML" do
-    assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
+    assert_raise ParseError,
                  ~r/end of template reached without closing tag for <style>/,
                  fn -> assert_formatter_doesnt_change("<style>foo") end
   end

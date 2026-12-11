@@ -17,6 +17,25 @@ defmodule Phoenix.LiveView.TagEngine.ParserTest do
     assert parse("\u00A0<p>x</p>\u00A0").nodes == parse(" <p>x</p> ").nodes
   end
 
+  test "includes the source snippet only once for malformed EEx" do
+    error = assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, fn -> parse("<%") end
+    assert length(:binary.matches(error.description, "1 | <%")) == 1
+  end
+
+  test "reports an unclosed block and interrupted comment at their opening positions" do
+    for source <- ["\n  <%if true do%>", "\n  <!--<%\n%>d"] do
+      error =
+        assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError, fn -> parse(source) end
+
+      assert {error.line, error.column} == {2, 3}
+    end
+  end
+
+  test "tracks columns after a closing style tag" do
+    assert %Parser{nodes: [_, {:block, _, "p", _, _, %{column: 16}, _}]} =
+             parse("<style></style><p></p>")
+  end
+
   describe "eex blocks" do
     test "merges split clause middle expressions" do
       source =
