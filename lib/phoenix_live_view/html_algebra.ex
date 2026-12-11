@@ -707,6 +707,8 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     Enum.all?(comments, &safe_to_migrate?(&1.text, 0))
   end
 
+  # EEx would tokenize the embedded opener again outside the original EEx tag.
+  defp safe_to_migrate?("<%" <> _rest, _acc), do: false
   defp safe_to_migrate?(~S[\{] <> rest, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?(~S[\}] <> rest, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?("{" <> rest, acc), do: safe_to_migrate?(rest, acc + 1)

@@ -50,6 +50,16 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "does not expose an embedded EEx opener during curly migration" do
+    assert_formatter_doesnt_change(~S(<%= "<%" %>) <> "\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+
+    assert_formatter_doesnt_change(~S(<%= "before <% after" %>) <> "\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "does not migrate a trailing backslash that would escape the closing brace" do
     assert_formatter_output("<%=#\\%>", "<%= #\\ %>\n", migrate_eex_to_curly_interpolation: true)
   end
