@@ -1691,10 +1691,13 @@ export default class View {
       el.classList.add(`phx-${eventType}-loading`);
       const disableText = el.getAttribute(disableWith);
       if (disableText !== null) {
-        if (!el.getAttribute(PHX_DISABLE_WITH_RESTORE)) {
-          el.setAttribute(PHX_DISABLE_WITH_RESTORE, el.textContent || "");
-        }
+        // an empty phx-disable-with only disables the element, leaving its
+        // content untouched, so there is nothing to restore later; restoring
+        // would replace any child elements (such as icons) with plain text
         if (disableText !== "") {
+          if (!el.getAttribute(PHX_DISABLE_WITH_RESTORE)) {
+            el.setAttribute(PHX_DISABLE_WITH_RESTORE, el.textContent || "");
+          }
           el.textContent = disableText;
         }
         // PHX_DISABLED could have already been set in disableForm
