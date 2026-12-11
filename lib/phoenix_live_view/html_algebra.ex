@@ -335,7 +335,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         concat([doc, children, expr])
       end)
 
-    {:block, group(concat("<%#{meta.opt} #{expr} %>", doc))}
+    {:block, group(concat(eex_block_open(meta.opt, expr), doc))}
   end
 
   # Handle EEX blocks
@@ -347,7 +347,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         {concat(doc, force_unfit(next_doc)), stab?}
       end)
 
-    {:block, group(concat("<%#{meta.opt} #{expr} %>", doc))}
+    {:block, group(concat(eex_block_open(meta.opt, expr), doc))}
   end
 
   defp to_algebra({:eex_comment, text}, _context) do
@@ -549,6 +549,9 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     do: ~s(#{attr}=#{value})
 
   defp render_attribute({attr, nil, _}, _formatters, _opts), do: ~s(#{attr})
+
+  defp eex_block_open(opt, "\n" <> _ = expr), do: "<%#{opt}#{expr} %>"
+  defp eex_block_open(opt, expr), do: "<%#{opt} #{expr} %>"
 
   # Handle EEx clauses
   #

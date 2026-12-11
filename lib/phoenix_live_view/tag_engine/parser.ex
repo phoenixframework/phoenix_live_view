@@ -165,16 +165,24 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
        when type in @eex_expr do
     meta = %{opt: opt, line: line, column: column}
 
-    {[{:eex, type, expr |> List.to_string() |> maybe_trim_eex(opts.trim_eex), meta} | tokens],
-     cont}
+    expr = maybe_trim_eex(List.to_string(expr), type, opts.trim_eex)
+    {[{:eex, type, expr, meta} | tokens], cont}
   end
 
   defp do_tokenize(_node, acc, _contents, _opts) do
     acc
   end
 
-  defp maybe_trim_eex(string, true), do: String.trim(string)
-  defp maybe_trim_eex(string, _), do: string
+  # EEx classifies "end ... do" as a middle expression unless a newline
+  # precedes "end". Keep that newline when formatting a block opener.
+  defp maybe_trim_eex(string, :start_expr, true) do
+    if Regex.match?(~r/^\s*\n\s*end\b/, string),
+      do: "\n" <> String.trim(string),
+      else: String.trim(string)
+  end
+
+  defp maybe_trim_eex(string, _, true), do: String.trim(string)
+  defp maybe_trim_eex(string, _, false), do: string
 
   # Build an HTML Tree according to the tokens from the EEx and HTML tokenizers.
   #

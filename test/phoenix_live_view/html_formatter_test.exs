@@ -50,6 +50,10 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_doesnt_change("<!--<%% <%= @value %> <%%-->\n")
   end
 
+  test "preserves a newline that distinguishes an EEx block opener from a middle clause" do
+    assert_formatter_output("<%\nend do%><%end%>", "<%\nend do %>\n<% end %>\n")
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
