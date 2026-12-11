@@ -372,7 +372,15 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     if context.mode == :preserve do
       {:inline, concat(["{", text, "}"])}
     else
-      doc = expr_to_code_algebra(text, meta, context.opts)
+      {quoted, comments} = expr_to_quoted(text, meta, context.opts)
+
+      doc =
+        if safe_to_move_comments?(comments) do
+          quoted_to_code_algebra(quoted, comments, context.opts)
+        else
+          string(text)
+        end
+
       {:inline, concat(["{", doc, "}"])}
     end
   end
@@ -524,12 +532,16 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         group(concat(["#{attr}={", expr, "}"]))
 
       {quoted, comments} ->
-        expr =
-          break("")
-          |> concat(quoted_to_code_algebra(quoted, comments, opts))
-          |> nest(2)
+        if safe_to_move_comments?(comments) do
+          expr =
+            break("")
+            |> concat(quoted_to_code_algebra(quoted, comments, opts))
+            |> nest(2)
 
-        group(concat(["#{attr}={", expr, concat(break(""), "}")]))
+          group(concat(["#{attr}={", expr, concat(break(""), "}")]))
+        else
+          concat(["#{attr}={", string(value), "}"])
+        end
     end
   end
 
@@ -652,6 +664,12 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp remove_indentation(<<?\t, rest::binary>>, indent), do: remove_indentation(rest, indent - 2)
   defp remove_indentation(<<?\s, rest::binary>>, indent), do: remove_indentation(rest, indent - 1)
   defp remove_indentation(rest, _indent), do: rest
+
+  # The Elixir formatter can move trailing comments above the expression.
+  # HEEx counts braces even in comments, so moving one can close the expression early.
+  defp safe_to_move_comments?(comments) do
+    Enum.all?(comments, &safe_to_migrate?(&1.text, 0))
+  end
 
   defp safe_to_migrate?(~S[\{] <> rest, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?(~S[\}] <> rest, acc), do: safe_to_migrate?(rest, acc)
