@@ -139,6 +139,31 @@ defmodule Phoenix.LiveView.RouterTest do
                })
     end
 
+    test "a routed LiveView rejects a join with swapped session and static tokens", %{
+      conn: conn
+    } do
+      path = "/lifecycle/mount-mods"
+      html = conn |> get(path) |> html_response(200)
+      {_document, tree} = DOM.parse_document(html)
+      [{id, session_token, static_token}] = TreeDOM.find_live_views(tree)
+
+      assert {:ok, socket} = ChannelTest.connect(Socket, %{}, connect_info: %{session: %{}})
+
+      assert {:error, %{reason: "stale"}} =
+               ChannelTest.join(socket, Channel, "lv:#{id}", %{
+                 "session" => static_token,
+                 "static" => session_token,
+                 "url" => "http://www.example.com#{path}",
+                 "params" => %{}
+               })
+
+      assert {:error, :invalid} =
+               Session.verify_session(@endpoint, "lv:#{id}", session_token, session_token)
+
+      assert {:error, :invalid} =
+               Session.verify_session(@endpoint, "lv:#{id}", static_token, static_token)
+    end
+
     test "with defaults", %{conn: conn} do
       path = "/thermo-live-session"
 
