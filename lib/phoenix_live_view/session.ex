@@ -11,6 +11,7 @@ defmodule Phoenix.LiveView.Session do
             redirected?: false,
             router: nil,
             route_required?: false,
+            sticky?: false,
             flash: nil,
             live_session_name: nil,
             assign_new: []
@@ -34,7 +35,8 @@ defmodule Phoenix.LiveView.Session do
         root_view: new_root_view,
         root_pid: root_pid,
         assign_new: [],
-        redirected?: true
+        redirected?: true,
+        sticky?: false
     }
   end
 
@@ -71,6 +73,7 @@ defmodule Phoenix.LiveView.Session do
         assign_new: merged_session.assign_new,
         live_session_name: live_session_name,
         route_required?: route_required?(session),
+        sticky?: sticky?(session),
         # optional keys
         router: merged_session[:router],
         flash: merged_session[:flash]
@@ -87,6 +90,15 @@ defmodule Phoenix.LiveView.Session do
   # including those for sticky LiveViews.
   defp route_required?(session) do
     not is_nil(session[:router]) and Map.has_key?(session, :live_session_name)
+  end
+
+  defp sticky?(%{sticky?: sticky?}), do: sticky? == true
+
+  # TODO: Remove this fallback in 1.3. Older root tokens always include
+  # live_session_name, even for a session named nil. Nested tokens omit the key,
+  # and only sticky nested tokens set parent_pid to nil.
+  defp sticky?(session) do
+    is_nil(session[:parent_pid]) and not Map.has_key?(session, :live_session_name)
   end
 
   defp verify_topic("lv:" <> session_id, session_id), do: :ok

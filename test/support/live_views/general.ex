@@ -132,6 +132,10 @@ defmodule Phoenix.LiveViewTest.Support.ClockControlsLive do
     send(socket.parent_pid, :snooze)
     {:noreply, socket}
   end
+
+  def handle_info({:run, func}, socket) do
+    func.(socket)
+  end
 end
 
 defmodule Phoenix.LiveViewTest.Support.DashboardLive do

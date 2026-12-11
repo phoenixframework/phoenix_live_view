@@ -1147,7 +1147,8 @@ defmodule Phoenix.LiveView.Channel do
       parent_pid: parent,
       root_pid: root_pid,
       session: verified_user_session,
-      router: router
+      router: router,
+      sticky?: sticky?
     } = verified
 
     %Phoenix.Socket{
@@ -1182,7 +1183,7 @@ defmodule Phoenix.LiveView.Channel do
       root_pid: root_pid || self(),
       id: id,
       router: router,
-      sticky?: params["sticky"]
+      sticky?: sticky?
     }
 
     {params, host_uri, action} =
