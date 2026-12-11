@@ -2482,6 +2482,18 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "keeps string expressions that require Elixir or HTML escaping" do
+    assert_formatter_doesnt_change(~S"""
+    <p title={"a\nb"}></p>
+    <p title={"a\\b"}></p>
+    <p title={"&amp;"}></p>
+    <p title={"<x>"}></p>
+    <p title={"it's"}></p>
+    """)
+
+    assert_formatter_output(~S(<p title={"plain"}></p>), ~S(<p title="plain"></p>) <> "\n")
+  end
+
   test "doesn't flatten strings containing double quotes (#3336)" do
     assert_formatter_doesnt_change(~S"""
     <div data-foo={"{\"tag\": \"<something>\"}"}></div>
