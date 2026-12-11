@@ -112,7 +112,6 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     file = Keyword.get(opts, :file, "nofile")
     indentation = Keyword.get(opts, :indentation, 0)
     trim_eex = Keyword.get(opts, :trim_eex, true)
-    preserve_eex_escapes = Keyword.get(opts, :preserve_eex_escapes, false)
     strip_eex_comments = Keyword.get(opts, :strip_eex_comments, false)
     tag_handler = Keyword.fetch!(opts, :tag_handler)
 
@@ -130,7 +129,6 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
           file: file,
           indentation: indentation,
           trim_eex: trim_eex,
-          preserve_eex_escapes: preserve_eex_escapes,
           strip_eex_comments: strip_eex_comments,
           tag_handler: tag_handler
         })
@@ -142,12 +140,9 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
   defp do_tokenize({:text, text, meta}, {tokens, cont}, source, %{
          file: file,
          indentation: indentation,
-         tag_handler: tag_handler,
-         preserve_eex_escapes: preserve_eex_escapes
+         tag_handler: tag_handler
        }) do
-    # EEx.tokenize decodes <%% in text. Restore it before tracking source columns.
     text = List.to_string(text)
-    text = if preserve_eex_escapes, do: String.replace(text, "<%", "<%%"), else: text
     meta = [line: meta.line, column: meta.column]
     state = Tokenizer.init(indentation, file, source, tag_handler)
     Tokenizer.tokenize(text, meta, tokens, cont, state)

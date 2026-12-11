@@ -45,11 +45,6 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
-  test "preserves escaped EEx delimiters in HTML comments" do
-    assert_formatter_doesnt_change("<!--<%%%-->\n")
-    assert_formatter_doesnt_change("<!--<%% <%= @value %> <%%-->\n")
-  end
-
   test "reports malformed EEx and HTML comments as parse errors" do
     for {input, message} <- [
           {"<%", ~r/expected closing/},
