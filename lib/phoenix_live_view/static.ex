@@ -9,7 +9,7 @@ defmodule Phoenix.LiveView.Static do
   alias Phoenix.LiveView.{Socket, Utils, Diff, Route, Lifecycle}
 
   # Token version. Should be changed whenever new data is stored.
-  @token_vsn 6
+  @token_vsn 7
   @phoenix_reload_status "__phoenix_reload_status__"
 
   def token_vsn, do: @token_vsn

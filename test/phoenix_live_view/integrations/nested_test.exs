@@ -7,7 +7,7 @@ defmodule Phoenix.LiveView.NestedTest do
 
   alias Phoenix.ChannelTest
   alias Phoenix.LiveView
-  alias Phoenix.LiveView.{Channel, Session, Socket, Static}
+  alias Phoenix.LiveView.{Channel, Socket}
   alias Phoenix.LiveViewTest.{DOM, TreeDOM}
   alias Phoenix.LiveViewTest.Support.{Endpoint, ClockLive, ClockControlsLive, LiveInComponent}
 
@@ -409,34 +409,6 @@ defmodule Phoenix.LiveView.NestedTest do
       send(pid, {:run, fn socket -> {:noreply, LiveView.push_navigate(socket, to: "/clock")} end})
 
       assert_receive {:DOWN, ^ref, :process, ^pid, {:shutdown, {:live_redirect, _}}}
-    end
-
-    # TODO: Remove in 1.3 together with the fallback in Session.
-    test "tokens without the sticky flag fall back to the token shape" do
-      root = %{live_session_name: nil, parent_pid: nil}
-      sticky_child = %{parent_pid: nil}
-      nested_child = %{parent_pid: self()}
-
-      for {token_fields, sticky?} <- [{root, false}, {sticky_child, true}, {nested_child, false}] do
-        token =
-          Static.sign_token(
-            @endpoint,
-            Map.merge(
-              %{
-                id: "phx-legacy",
-                view: ClockControlsLive,
-                root_view: ClockControlsLive,
-                router: nil,
-                root_pid: nil,
-                session: %{}
-              },
-              token_fields
-            )
-          )
-
-        assert {:ok, %Session{sticky?: ^sticky?}} =
-                 Session.verify_session(@endpoint, "lv:phx-legacy", token, nil)
-      end
     end
   end
 end

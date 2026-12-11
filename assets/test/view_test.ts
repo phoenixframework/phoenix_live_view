@@ -2100,7 +2100,6 @@ describe("View", function () {
       static: null,
       url: undefined,
       redirect: undefined,
-      sticky: false,
     });
 
     el.innerHTML +=
@@ -2124,7 +2123,6 @@ describe("View", function () {
           "http://localhost/img/tracked.png",
         ],
       },
-      sticky: false,
     });
   });
 
