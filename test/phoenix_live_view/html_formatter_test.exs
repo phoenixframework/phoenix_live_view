@@ -32,6 +32,10 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "does not migrate a trailing backslash that would escape the closing brace" do
+    assert_formatter_output("<%=#\\%>", "<%= # \\ %>\n", migrate_eex_to_curly_interpolation: true)
+  end
+
   test "errors on invalid HTML" do
     assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
                  ~r/end of template reached without closing tag for <style>/,
