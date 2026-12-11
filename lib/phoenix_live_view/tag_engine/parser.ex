@@ -429,10 +429,14 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
   end
 
   # An HTML closing tag cannot cross an open EEx block, with or without clauses.
-  defp to_tree([{:close, _, name, meta} | _], _buffer, [block | _], _state)
+  defp to_tree([{:close, _, _, meta} | _], _buffer, [block | _], state)
        when elem(block, 0) == :eex_block do
     opening = elem(block, 2)
-    message = "expected closing <% end %> for EEx block at line #{opening.line} before </#{name}>"
+
+    message =
+      "unexpected closing tag </#{meta.tag_name}> inside EEx block opened at line #{opening.line}" <>
+        void_tag_note(meta.tag_name, state)
+
     {:error, meta.line, meta.column, message}
   end
 
@@ -522,14 +526,16 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     to_tree(tokens, [{:eex_block, expr, block, meta} | upper_buffer], stack, state)
   end
 
-  # end_expr reached but unclosed tag on stack (inside a do-block)
+  # EEx clause boundary reached with an unclosed tag on the stack.
   defp to_tree(
-         [{:eex, :end_expr, _end_expr, _end_meta} | _tokens],
+         [{:eex, type, _expr, _meta} | _tokens],
          _buffer,
          [{_type, _name, _attrs, %{line: line, column: column} = meta, _upper_buffer} | _stack],
          _state
-       ) do
-    message = "end of do-block reached without closing tag for <#{meta.tag_name}>"
+       )
+       when type in [:middle_expr, :end_expr] do
+    boundary = if type == :middle_expr, do: "end of EEx clause", else: "end of do-block"
+    message = "#{boundary} reached without closing tag for <#{meta.tag_name}>"
     {:error, line, column, message}
   end
 

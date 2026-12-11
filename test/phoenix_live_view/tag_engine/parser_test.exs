@@ -47,7 +47,7 @@ defmodule Phoenix.LiveView.TagEngine.ParserTest do
         assert {error.line, error.column} == {3, 1}
 
         assert error.description =~
-                 "expected closing <% end %> for EEx block at line 2 before </div>"
+                 "unexpected closing tag </div> inside EEx block opened at line 2"
       end
     end
 

@@ -67,8 +67,8 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     for {input, message} <- [
           {"<%", "expected closing"},
           {"<!--<%\n%>d", "1:1: expected closing `-->` for comment"},
-          {"<div><%= if true do %></div>", "expected closing <% end %>"},
-          {"<div><%= if true do %><% else %></div>", "expected closing <% end %>"},
+          {"<div><%= if true do %></div>", "unexpected closing tag </div>"},
+          {"<div><%= if true do %><% else %></div>", "unexpected closing tag </div>"},
           {"<%do%>", "without closing EEx block"},
           {"<%if true do%><%else%>", "without closing EEx block"},
           {"<!--<%do%>--><%end%>", "expected closing `-->` for comment"}
@@ -76,6 +76,27 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
       error = assert_raise ParseError, fn -> HTMLFormatter.format(input, []) end
       assert Exception.message(error) =~ message
     end
+  end
+
+  test "reports unexpected closing tags inside EEx using their original names" do
+    for tag <- ["div", ".foo", ":bar", "br"] do
+      error =
+        assert_raise ParseError, fn ->
+          HTMLFormatter.format("<%= if true do %></#{tag}><% end %>", [])
+        end
+
+      assert error.description =~ "unexpected closing tag </#{tag}> inside EEx block"
+      if tag == "br", do: assert(error.description =~ "void tag")
+    end
+  end
+
+  test "reports tags left open across EEx clauses" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("<%= if true do %><div><% else %></div><% end %>", [])
+      end
+
+    assert error.description == "end of EEx clause reached without closing tag for <div>"
   end
 
   test "locates an interrupted comment at its opening delimiter" do
