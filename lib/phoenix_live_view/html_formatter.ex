@@ -322,6 +322,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
           tag_handler: Phoenix.LiveView.HTMLEngine,
           file: "nofile",
           skip_macro_components: true,
+          trim_leading: &Tokenizer.trim_leading/1,
           prune_text_after_slots: false,
           process_buffer: &process_buffer/1
         )
@@ -409,9 +410,14 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     rescue
       _ -> counter
     else
-      char when char in [?\s, ?\t, ?\r, ?\f] -> count_newlines_until_text(binary, counter, pos + inc, inc)
-      ?\n -> count_newlines_until_text(binary, counter + 1, pos + inc, inc)
-      _ -> counter
+      char when char in [?\s, ?\t, ?\r, ?\f] ->
+        count_newlines_until_text(binary, counter, pos + inc, inc)
+
+      ?\n ->
+        count_newlines_until_text(binary, counter + 1, pos + inc, inc)
+
+      _ ->
+        counter
     end
   end
 

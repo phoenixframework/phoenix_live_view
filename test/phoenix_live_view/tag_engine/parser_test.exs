@@ -13,6 +13,10 @@ defmodule Phoenix.LiveView.TagEngine.ParserTest do
     )
   end
 
+  test "strips Unicode whitespace at template edges when compiling" do
+    assert parse("\u00A0<p>x</p>\u00A0").nodes == parse(" <p>x</p> ").nodes
+  end
+
   describe "eex blocks" do
     test "merges split clause middle expressions" do
       source =

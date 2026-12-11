@@ -134,7 +134,8 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
         })
       )
 
-    Tokenizer.finalize(tokens, file, cont, source)
+    trim_leading = Keyword.get(opts, :trim_leading, &String.trim_leading/1)
+    Tokenizer.finalize(tokens, file, cont, source, trim_leading)
   end
 
   defp do_tokenize({:text, text, meta}, {tokens, cont}, source, %{

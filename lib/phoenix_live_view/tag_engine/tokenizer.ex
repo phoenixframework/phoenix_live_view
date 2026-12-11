@@ -48,17 +48,17 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     end
   end
 
-  def finalize(_tokens, file, {:comment, line, column}, source) do
+  def finalize(_tokens, file, {:comment, line, column}, source, _trim_leading) do
     message = "expected closing `-->` for comment"
     meta = %{line: line, column: column}
     raise_syntax_error!(message, meta, %{source: source, file: file, indentation: 0})
   end
 
-  def finalize(tokens, _file, _cont, _source) do
+  def finalize(tokens, _file, _cont, _source, trim_leading) do
     tokens
-    |> strip_text_token_fully()
+    |> strip_text_token_fully(trim_leading)
     |> Enum.reverse()
-    |> strip_text_token_fully()
+    |> strip_text_token_fully(trim_leading)
   end
 
   @doc """
@@ -781,10 +781,10 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     end
   end
 
-  defp strip_text_token_fully(tokens) do
+  defp strip_text_token_fully(tokens, trim_leading) do
     with [{:text, text, _} | rest] <- tokens,
-         "" <- trim_leading(text) do
-      strip_text_token_fully(rest)
+         "" <- trim_leading.(text) do
+      strip_text_token_fully(rest, trim_leading)
     else
       _ -> tokens
     end
