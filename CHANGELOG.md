@@ -115,6 +115,30 @@ by setting `phx-ignore-missing-id` or disable it globally with the `:missing_for
 
 See the module documentation or `Phoenix.LiveViewTest` for more information.
 
+## v1.2.17 (2026-12-14)
+
+### Security fixes
+
+* [CVE-2026-147458](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-2q9v-377w-w77r): Fix LiveView joins accepting a static token in place of the session token, and the other way around
+* [CVE-2026-144882](https://github.com/phoenixframework/phoenix_live_view/security/advisories/GHSA-f9gv-6744-g3xg): Fix LiveView joins accepting a client-provided `sticky` flag, which kept a non-sticky LiveView running after navigation
+* [CVE-2026-134907](https://cna.erlef.org/cves/CVE-2026-134907.html): Fix quadratic time and unbounded memory use when a client registers many upload entries
+
+### Bug fixes
+
+* Clean up LiveComponents when the whole template changes ([#4471](https://github.com/phoenixframework/phoenix_live_view/pull/4471))
+* Fix stale nested clones overwriting focused inputs on unlock ([#4513](https://github.com/phoenixframework/phoenix_live_view/pull/4513))
+* Refresh the history id of the main LiveView after a reload ([#4510](https://github.com/phoenixframework/phoenix_live_view/pull/4510))
+* Handle a `nil` redirect or url on LiveView join instead of crashing ([#4516](https://github.com/phoenixframework/phoenix_live_view/pull/4516))
+* Reject signed tokens of the wrong type in the reload status cookie and the upload channel instead of crashing
+* Fix multiple issues in the HTML formatter ([#4539](https://github.com/phoenixframework/phoenix_live_view/pull/4539))
+* Fix a component being destroyed although the server re-rendered it while it was being removed ([#4545](https://github.com/phoenixframework/phoenix_live_view/pull/4545))
+
+### Enhancements
+
+* Don't log the session in `Phoenix.LiveView.Logger`
+* Sort changed assign keys so compiled templates are deterministic ([#4511](https://github.com/phoenixframework/phoenix_live_view/pull/4511))
+* Avoid parsing the join HTML three times ([#4508](https://github.com/phoenixframework/phoenix_live_view/pull/4508))
+
 ## v1.2.16 (2026-12-09)
 
 ### Security fixes
