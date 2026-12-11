@@ -64,6 +64,13 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert_formatter_output("<%=#\\%>", "<%= #\\ %>\n", migrate_eex_to_curly_interpolation: true)
   end
 
+  test "keeps the newline between a trailing backslash comment and a closing brace" do
+    assert_formatter_doesnt_change("{x\n# c \\\n}\n")
+    assert_formatter_doesnt_change("{# c \\\n}\n")
+    assert_formatter_doesnt_change("{x\n# c \\\n  }\n")
+    assert_formatter_output("{x\n# c\n}", "{x\n# c}\n")
+  end
+
   test "keeps comments that balance braces in place" do
     assert_formatter_doesnt_change(~S(<p class={"{" # }}></p>) <> "\n")
     assert_formatter_doesnt_change(~S({"{" # }}) <> "\n")

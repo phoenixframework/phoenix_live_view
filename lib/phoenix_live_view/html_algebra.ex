@@ -374,8 +374,12 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     else
       {quoted, comments} = expr_to_quoted(text, meta, context.opts)
 
+      # Removing the final newline after a comment ending in a backslash
+      # would escape the closing brace.
+      keep_newline? = comments != [] and String.ends_with?(String.trim_trailing(text), "\\")
+
       doc =
-        if safe_to_move_comments?(comments) do
+        if not keep_newline? and safe_to_move_comments?(comments) do
           quoted_to_code_algebra(quoted, comments, context.opts)
         else
           string(text)
