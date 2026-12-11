@@ -270,13 +270,6 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   end
 
   defp to_algebra({:block, _type, _name, attrs, block, %{tag_name: name}, _close_meta}, context) do
-    context =
-      if context.migrate and List.keymember?(attrs, "phx-no-curly-interpolation", 0) do
-        %{context | migrate: false}
-      else
-        context
-      end
-
     inline? = inline?(name, context)
     {block, force_newline?} = trim_block_newlines(block, inline?)
     inline? = inline? and not force_newline?
@@ -346,16 +339,18 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   end
 
   defp to_algebra({:eex, text, %{opt: opt} = meta}, context) do
+    migrate? = context.migrate and opt == ~c"=" and not Map.get(meta, :no_curly, false)
+
     cond do
       context.mode == :preserve ->
         {:inline, concat(["<%#{opt} ", text, " %>"])}
 
       # A trailing backslash would escape the closing brace. Keep the comment
       # in place so a second pass cannot migrate the expression either.
-      context.migrate and opt == ~c"=" and String.ends_with?(text, "\\") ->
+      migrate? and String.ends_with?(text, "\\") ->
         {:inline, concat(["<%= ", text, " %>"])}
 
-      context.migrate and opt == ~c"=" and safe_to_migrate?(text, 0) ->
+      migrate? and safe_to_migrate?(text, 0) ->
         to_algebra({:body_expr, text, meta}, context)
 
       true ->

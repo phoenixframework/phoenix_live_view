@@ -594,6 +594,34 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "migrates after void and self-closing tags without leaking interpolation scope" do
+    assert_formatter_output(
+      "<input phx-no-curly-interpolation><%= @x %>",
+      "<input phx-no-curly-interpolation />{@x}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+
+    assert_formatter_output(
+      "<div phx-no-curly-interpolation><br><%= @a %></div><%= @b %>",
+      "<div phx-no-curly-interpolation><br><%= @a %></div>{@b}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "respects disabled interpolation across nested EEx and components" do
+    assert_formatter_doesnt_change(
+      """
+      <.foo phx-no-curly-interpolation>
+        <!-- <%= @a %> -->
+        <%= if @show do %>
+          <%= @b %>
+        <% end %>
+      </.foo>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "migrates from eex to curly braces" do
     input = """
       <section>

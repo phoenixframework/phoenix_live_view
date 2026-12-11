@@ -157,7 +157,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
 
     case Tokenizer.tokenize(text, meta, tokens, cont, state) do
       {[{:text, text, %{context: [:comment_start | _]} = meta} | rest],
-       {:comment, line, column} = opening} ->
+       {{:comment, line, column}, _} = opening} ->
         location = %{file: file, line: line, column: column}
         {[{:text, text, Map.put(meta, :comment_location, location)} | rest], opening}
 
@@ -182,6 +182,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
        )
        when type in @eex_expr do
     meta = %{opt: opt, line: line, column: column}
+    meta = if cont == {:text, :enabled}, do: meta, else: Map.put(meta, :no_curly, true)
 
     {[{:eex, type, expr |> List.to_string() |> maybe_trim_eex(opts.trim_eex), meta} | tokens],
      cont}
