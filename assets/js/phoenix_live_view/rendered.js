@@ -452,9 +452,6 @@ export default class Rendered {
   // which is under 1% of a patch once the DOM work around it is counted — not
   // worth a capability flag a buffer can forget to set.
   dynamicsToBuffer(node, statics, templates, output, changeTracking) {
-    if (statics === undefined) {
-      throw new Error("a diff refers to statics this tree never received");
-    }
     const buffer = output.buffer;
     for (let i = 0; i < statics.length - 1; i++) {
       buffer.write(statics[i]);

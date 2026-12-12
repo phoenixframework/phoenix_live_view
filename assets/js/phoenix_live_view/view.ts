@@ -991,7 +991,10 @@ export default class View {
       if (!(error instanceof OutOfStepError)) {
         throw error;
       }
-      this.rejoinForFreshRender(error);
+      this.logError("render.out-of-step", `${error.message}; reloading`, {
+        error: error.cause,
+      });
+      this.liveSocket.reloadWithJitter(this);
     }
     return true;
   }
@@ -1031,20 +1034,6 @@ export default class View {
     this.liveSocket.dispatchEvents(events);
     if (phxChildrenAdded) {
       this.joinNewChildren();
-    }
-  }
-
-  // Until the new join replaces the tree, later diffs are held, then dropped
-  // as belonging to the previous join.
-  private rejoinForFreshRender(error: OutOfStepError) {
-    this.logError(
-      "render.out-of-step",
-      `${error.message}; rejoining for a fresh render`,
-      { error: error.cause },
-    );
-    this.joinPending = true;
-    if (this.isConnected()) {
-      (this.channel as any).rejoin();
     }
   }
 
