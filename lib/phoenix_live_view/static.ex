@@ -37,12 +37,17 @@ defmodule Phoenix.LiveView.Static do
     end
   end
 
-  defp live_session(%Plug.Conn{} = conn) do
+  defp live_session(%Plug.Conn{} = conn, view, router) when not is_nil(router) do
     case conn.private[:phoenix_live_view] do
-      {_view, _opts, %{name: _name, extra: _extra} = lv_session} -> lv_session
-      nil -> nil
+      {^view, route_opts, %{name: _name, extra: _extra} = lv_session} ->
+        if route_opts[:router] == router, do: lv_session
+
+      _ ->
+        nil
     end
   end
+
+  defp live_session(%Plug.Conn{}, _view, nil), do: nil
 
   defp load_session(conn_or_socket_session, opts) do
     user_session = Keyword.get(opts, :session, %{})
@@ -124,11 +129,11 @@ defmodule Phoenix.LiveView.Static do
   defp do_render(%Plug.Conn{} = conn, endpoint, view, opts) do
     conn_session = maybe_get_session(conn)
     {to_sign_session, mount_session} = load_session(conn_session, opts)
-    live_session = live_session(conn)
+    router = Keyword.get(opts, :router)
+    live_session = live_session(conn, view, router)
     config = load_live!(view, :view)
     lifecycle = lifecycle(config, live_session)
     {tag, extended_attrs} = container(config, opts)
-    router = Keyword.get(opts, :router)
     action = Keyword.get(opts, :action)
     flash = Map.get(conn.assigns, :flash) || Map.get(conn.private, :phoenix_flash, %{})
     request_url = Plug.Conn.request_url(conn)
