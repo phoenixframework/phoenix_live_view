@@ -225,7 +225,7 @@ defmodule Phoenix.LiveViewTest.ClientProxy do
 
         # This helper is started after the channel so that the test supervisor
         # shuts it down first. It lets the LiveView gracefully shut down async
-        # tasks without requiring the LV to trap exists itself.
+        # tasks without requiring the LV to trap exits itself.
         start_async_shutdown_helper(pid, state)
 
         receive do
