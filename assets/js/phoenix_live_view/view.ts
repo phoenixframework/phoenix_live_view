@@ -68,7 +68,7 @@ import ElementRef from "./element_ref";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
-import Rendered from "./rendered";
+import Rendered, { OutOfStepError } from "./rendered";
 import { ViewHook } from "./view_hook";
 import JS from "./js";
 
@@ -985,6 +985,18 @@ export default class View {
       return false;
     }
 
+    try {
+      this.patchWithDiff(diff, events);
+    } catch (error) {
+      if (!(error instanceof OutOfStepError)) {
+        throw error;
+      }
+      this.rejoinForFreshRender(error);
+    }
+    return true;
+  }
+
+  private patchWithDiff(diff, events) {
     this.rendered!.mergeDiff(diff);
     let phxChildrenAdded = false;
 
@@ -1020,8 +1032,20 @@ export default class View {
     if (phxChildrenAdded) {
       this.joinNewChildren();
     }
+  }
 
-    return true;
+  // Until the new join replaces the tree, later diffs are held, then dropped
+  // as belonging to the previous join.
+  private rejoinForFreshRender(error: OutOfStepError) {
+    this.logError(
+      "render.out-of-step",
+      `${error.message}; rejoining for a fresh render`,
+      { error: error.cause },
+    );
+    this.joinPending = true;
+    if (this.isConnected()) {
+      (this.channel as any).rejoin();
+    }
   }
 
   renderContainer(diff, kind) {

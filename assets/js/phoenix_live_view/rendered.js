@@ -21,6 +21,27 @@ import { RenderingBuffer } from "./rendered/buffer";
 import { modifyRoot } from "./rendered/modify_root";
 import { logError } from "./diagnostics";
 
+/**
+ * Merging and rendering change the tree in place, so once either throws, the
+ * tree no longer holds what the server believes the client has.
+ * @internal
+ */
+export class OutOfStepError extends Error {
+  constructor(cause) {
+    super(`rendered tree is out of step with the server: ${cause.message}`);
+    this.name = "OutOfStepError";
+    this.cause = cause;
+  }
+}
+
+const rethrowAsOutOfStep = (fn) => {
+  try {
+    return fn();
+  } catch (error) {
+    throw new OutOfStepError(error);
+  }
+};
+
 /** @internal */
 export default class Rendered {
   static extract(diff) {
@@ -50,15 +71,16 @@ export default class Rendered {
   }
 
   toString(onlyCids) {
-    const { buffer: str, streams: streams } = this.recursiveToString(
-      this.rendered,
-      this.rendered[COMPONENTS],
-      onlyCids,
-      true,
-      {},
-      null,
+    return rethrowAsOutOfStep(() =>
+      this.recursiveToString(
+        this.rendered,
+        this.rendered[COMPONENTS],
+        onlyCids,
+        true,
+        {},
+        null,
+      ),
     );
-    return { buffer: str, streams: streams };
   }
 
   // cid identifies the subtree being rendered to the buffer: null for the root
@@ -114,6 +136,10 @@ export default class Rendered {
   }
 
   mergeDiff(diff) {
+    rethrowAsOutOfStep(() => this.mergeIntoTree(diff));
+  }
+
+  mergeIntoTree(diff) {
     // Anything the buffer class wants to keep of this diff it has to copy now,
     // before the merge below adopts diff subtrees into the tree and mutates
     // them. What it keeps is tagged with the class that kept it, so a class
@@ -317,10 +343,8 @@ export default class Rendered {
   }
 
   componentToString(cid) {
-    const { buffer: str, streams } = this.recursiveCIDToString(
-      this.rendered[COMPONENTS],
-      cid,
-      null,
+    const { buffer: str, streams } = rethrowAsOutOfStep(() =>
+      this.recursiveCIDToString(this.rendered[COMPONENTS], cid, null),
     );
     const [strippedHTML, _before, _after] = modifyRoot(str, {});
     return { buffer: strippedHTML, streams: streams };
@@ -428,6 +452,9 @@ export default class Rendered {
   // which is under 1% of a patch once the DOM work around it is counted — not
   // worth a capability flag a buffer can forget to set.
   dynamicsToBuffer(node, statics, templates, output, changeTracking) {
+    if (statics === undefined) {
+      throw new Error("a diff refers to statics this tree never received");
+    }
     const buffer = output.buffer;
     for (let i = 0; i < statics.length - 1; i++) {
       buffer.write(statics[i]);
