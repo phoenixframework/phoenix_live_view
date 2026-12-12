@@ -112,9 +112,23 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     file = Keyword.get(opts, :file, "nofile")
     indentation = Keyword.get(opts, :indentation, 0)
     trim_eex = Keyword.get(opts, :trim_eex, true)
+    split_comments = Keyword.get(opts, :split_comments, false)
     strip_eex_comments = Keyword.get(opts, :strip_eex_comments, false)
     tag_handler = Keyword.fetch!(opts, :tag_handler)
-    {:ok, eex_nodes} = EEx.tokenize(source, opts)
+
+    eex_nodes =
+      case EEx.tokenize(source, opts) do
+        {:ok, nodes} ->
+          nodes
+
+        {:error, message, meta} ->
+          # EEx already includes a code snippet in its error message.
+          raise Tokenizer.ParseError,
+            file: file,
+            line: meta.line,
+            column: meta.column,
+            description: message
+      end
 
     {tokens, cont} =
       Enum.reduce(
@@ -124,23 +138,38 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
           file: file,
           indentation: indentation,
           trim_eex: trim_eex,
+          split_comments: split_comments,
           strip_eex_comments: strip_eex_comments,
           tag_handler: tag_handler
         })
       )
 
-    Tokenizer.finalize(tokens, file, cont, source)
+    trim_leading = Keyword.get(opts, :trim_leading, &String.trim_leading/1)
+    Tokenizer.finalize(tokens, file, cont, source, trim_leading)
   end
 
   defp do_tokenize({:text, text, meta}, {tokens, cont}, source, %{
          file: file,
          indentation: indentation,
-         tag_handler: tag_handler
+         tag_handler: tag_handler,
+         split_comments: split_comments
        }) do
     text = List.to_string(text)
     meta = [line: meta.line, column: meta.column]
-    state = Tokenizer.init(indentation, file, source, tag_handler)
-    Tokenizer.tokenize(text, meta, tokens, cont, state)
+
+    state =
+      Tokenizer.init(indentation, file, source, tag_handler)
+      |> Map.put(:split_comments, split_comments)
+
+    case Tokenizer.tokenize(text, meta, tokens, cont, state) do
+      {[{:text, text, %{context: [:comment_start]} = meta} | rest],
+       {{:comment, line, column}, _} = opening} ->
+        location = %{file: file, line: line, column: column}
+        {[{:text, text, Map.put(meta, :comment_location, location)} | rest], opening}
+
+      result ->
+        result
+    end
   end
 
   defp do_tokenize({:comment, text, meta}, {tokens, cont}, _contents, opts) do
@@ -159,6 +188,7 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
        )
        when type in @eex_expr do
     meta = %{opt: opt, line: line, column: column}
+    meta = if cont == {:text, :enabled}, do: meta, else: Map.put(meta, :no_curly, true)
 
     {[{:eex, type, expr |> List.to_string() |> maybe_trim_eex(opts.trim_eex), meta} | tokens],
      cont}
@@ -272,6 +302,11 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     {:ok, %__MODULE__{nodes: Enum.reverse(buffer), directives: state.directives}}
   end
 
+  defp to_tree([], _buffer, [block | _], _state) when elem(block, 0) == :eex_block do
+    meta = elem(block, 2)
+    {:error, meta.line, meta.column, "end of template reached without closing EEx block"}
+  end
+
   defp to_tree(
          [],
          _buffer,
@@ -284,7 +319,8 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
 
   defp to_tree([{:text, text, meta} | tokens], buffer, stack, state) do
     # Preserve context for HTML comment handling in formatter
-    text_meta = Map.take(meta, [:context])
+    text_meta = Map.take(meta, [:context, :comment_location])
+
     buffer = process_buffer([{:text, text, text_meta} | buffer], state)
     to_tree(tokens, buffer, stack, state)
   end
@@ -399,6 +435,19 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     to_tree(tokens, buffer, stack, state)
   end
 
+  # An HTML closing tag cannot cross an open EEx block, with or without clauses.
+  defp to_tree([{:close, _, name, meta} | _], _buffer, [block | _], state)
+       when elem(block, 0) == :eex_block do
+    opening = elem(block, 2)
+    tag_name = Map.get(meta, :tag_name, name)
+
+    message =
+      "unexpected closing tag </#{tag_name}> inside EEx block opened at line #{opening.line}" <>
+        void_tag_note(tag_name, state)
+
+    {:error, meta.line, meta.column, message}
+  end
+
   # Mismatched close tag
   defp to_tree(
          [{:close, _close_type, close_name, close_meta} | _tokens],
@@ -485,14 +534,16 @@ defmodule Phoenix.LiveView.TagEngine.Parser do
     to_tree(tokens, [{:eex_block, expr, block, meta} | upper_buffer], stack, state)
   end
 
-  # end_expr reached but unclosed tag on stack (inside a do-block)
+  # EEx clause boundary reached with an unclosed tag on the stack.
   defp to_tree(
-         [{:eex, :end_expr, _end_expr, _end_meta} | _tokens],
+         [{:eex, type, _expr, _meta} | _tokens],
          _buffer,
          [{_type, _name, _attrs, %{line: line, column: column} = meta, _upper_buffer} | _stack],
          _state
-       ) do
-    message = "end of do-block reached without closing tag for <#{meta.tag_name}>"
+       )
+       when type in [:middle_expr, :end_expr] do
+    boundary = if type == :middle_expr, do: "end of EEx clause", else: "end of do-block"
+    message = "#{boundary} reached without closing tag for <#{meta.tag_name}>"
     {:error, line, column, message}
   end
 
