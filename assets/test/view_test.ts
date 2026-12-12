@@ -210,6 +210,102 @@ describe("View + DOM", function () {
     expect(view.el.innerHTML).not.toContain("new");
   });
 
+  describe("a diff the tree is out of step with", () => {
+    const outOfStepView = (initial) => {
+      liveSocket = new LiveSocket("/live", Socket);
+      const view = simulateJoinedView(liveViewDOM(), liveSocket);
+      view.update(initial, []);
+      const rejoin = jest.fn();
+      view["channel"]["rejoin"] = rejoin;
+      return { view, rejoin };
+    };
+
+    let consoleError;
+    beforeEach(() => {
+      consoleError = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => consoleError.mockRestore());
+
+    // The server sent `{0: {s: ["<b>", "</b>"], 0: "a"}}` next, and believes the
+    // client has those statics; the client never saw that diff.
+    const missedStatics = () => ({ s: ["<div>", "</div>"], 0: "plain" });
+    const usesMissedStatics = () => ({ 0: { 0: "b" } });
+
+    test("rejoins instead of throwing, and says why", () => {
+      const { view, rejoin } = outOfStepView(missedStatics());
+      const { diagnostics, stop } = captureDiagnostics();
+
+      expect(() => view.update(usesMissedStatics(), [])).not.toThrow();
+      stop();
+
+      expect(rejoin).toHaveBeenCalledTimes(1);
+      expect(diagnostics).toEqual([
+        expect.objectContaining({
+          code: "render.out-of-step",
+          level: "error",
+          viewId: view.id,
+        }),
+      ]);
+    });
+
+    test("holds later diffs until the rejoin replaces the tree", () => {
+      const { view, rejoin } = outOfStepView(missedStatics());
+      view.update(usesMissedStatics(), []);
+
+      expect(() => view.update({ 0: { 0: "c" } }, [])).not.toThrow();
+      expect(rejoin).toHaveBeenCalledTimes(1);
+      expect(view["pendingDiffs"].length).toBe(1);
+
+      view.onJoin({
+        rendered: { s: ["<div>", "</div>"], 0: { s: ["<b>", "</b>"], 0: "d" } },
+        liveview_version,
+      });
+
+      expect(view["pendingDiffs"]).toEqual([]);
+      expect(view.el.innerHTML).toContain("<b>d</b>");
+
+      view.update({ 0: { 0: "e" } }, []);
+      expect(view.el.innerHTML).toContain("<b>e</b>");
+    });
+
+    test("rejoins on a component-only diff", () => {
+      const { view, rejoin } = outOfStepView({
+        s: ["<div>", "</div>"],
+        0: 1,
+        c: { 1: { s: ["<p>", "</p>"], 0: "plain", r: 1 } },
+      });
+
+      expect(() =>
+        view.update({ c: { 1: { 0: { 0: "b" } } } }, []),
+      ).not.toThrow();
+      expect(rejoin).toHaveBeenCalledTimes(1);
+    });
+
+    test("rejoins when a stream entry uses statics it never got", () => {
+      const { view, rejoin } = outOfStepView({
+        s: ["<ul>", "</ul>"],
+        0: {
+          s: ["<li>", "</li>"],
+          k: { 0: { 0: "first" }, kc: 1 },
+          stream: ["rows", [], [], false],
+        },
+      });
+
+      expect(() =>
+        view.update(
+          {
+            0: {
+              k: { 0: { 0: { 0: "x" } }, kc: 1 },
+              stream: ["rows", [], [], false],
+            },
+          },
+          [],
+        ),
+      ).not.toThrow();
+      expect(rejoin).toHaveBeenCalledTimes(1);
+    });
+  });
+
   test("applyDiff with empty title uses default if present", async () => {
     appendTitle({}, "Foo");
 
