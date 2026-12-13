@@ -1,6 +1,14 @@
 defmodule Phoenix.LiveView.UploadEntry do
   @moduledoc """
   The struct representing an upload entry.
+
+  > #### Security Note {: .warning}
+  >
+  > All `client_*` fields (`client_name`, `client_relative_path`, `client_size`,
+  > `client_type`, `client_last_modified`, and `client_meta`) contain untrusted
+  > metadata reported by the client and can be forged. Do not rely on them for
+  > security decisions, storage paths, or `Content-Type` headers without
+  > validating the uploaded file contents on the server.
   """
 
   alias Phoenix.LiveView.UploadEntry
