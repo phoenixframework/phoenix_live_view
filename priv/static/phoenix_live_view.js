@@ -4769,8 +4769,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           params: this.connectParams(liveReferer),
           session: this.getSession(),
           static: this.getStatic(),
-          flash: (_a = this.flash) != null ? _a : void 0,
-          sticky: this.el.hasAttribute(PHX_STICKY)
+          flash: (_a = this.flash) != null ? _a : void 0
         };
       });
       this.portalElementIds = /* @__PURE__ */ new Set();

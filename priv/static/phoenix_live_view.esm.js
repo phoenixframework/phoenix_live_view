@@ -4702,8 +4702,7 @@ var View = class _View {
         params: this.connectParams(liveReferer),
         session: this.getSession(),
         static: this.getStatic(),
-        flash: this.flash ?? void 0,
-        sticky: this.el.hasAttribute(PHX_STICKY)
+        flash: this.flash ?? void 0
       };
     });
     this.portalElementIds = /* @__PURE__ */ new Set();
