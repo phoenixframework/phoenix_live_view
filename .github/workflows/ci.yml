@@ -69,18 +69,25 @@ jobs:
 
       - name: Compile dependencies
         run: mix compile
-        if: ${{ !matrix.lint }}
+        if: ${{ !matrix.lint && !startsWith(matrix.elixir, 'main') }}
         env:
           MIX_ENV: test
 
       - name: Compile & lint dependencies
         run: mix compile --warnings-as-errors
-        if: ${{ matrix.lint || matrix.elixir == 'main' }}
+        if: ${{ matrix.lint || startsWith(matrix.elixir, 'main') }}
         env:
           MIX_ENV: test
 
+      # Elixir < 1.21 skips optional deps even when another dep requires them
+      # (fixed in elixir-lang/elixir@1d661fb91d), so only run this on >= 1.21.
       - name: Compile without optional deps
-        run: mix compile --no-optional-deps
+        run: |
+          if elixir -e 'System.halt(if Version.match?(System.version(), ">= 1.21.0-0"), do: 0, else: 1)'; then
+            mix compile --no-optional-deps
+          else
+            echo "Skipping: Elixir $(elixir -e 'IO.write(System.version())') < 1.21"
+          fi
         env:
           MIX_ENV: dev
 
