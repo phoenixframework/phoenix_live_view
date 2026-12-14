@@ -382,6 +382,8 @@ defmodule Phoenix.LiveView.Upload do
         :total -> max(conf.max_entries - conf.consumed_entries, 0)
       end
 
+    refs = MapSet.new(refs)
+
     refs =
       for {entry, i} <- Enum.with_index(conf.entries),
           entry.ref in refs,
