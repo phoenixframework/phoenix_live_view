@@ -126,6 +126,8 @@ export default class View {
   private pendingForms: Set<string>;
   private formsForRecovery: Record<string, HTMLFormElement>;
   private activeUploaders: Set<LiveUploader>;
+  // The latest cids_will_destroy message for each component that waits for a reply.
+  private destroyReports: Map<number, symbol>;
 
   constructor(
     el: Element,
@@ -181,6 +183,7 @@ export default class View {
     this.pendingDiffs = [];
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
+    this.destroyReports = new Map();
     this.redirect = false;
     this.href = null;
     this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -2813,6 +2816,17 @@ export default class View {
       // could be added back from the server so we don't skip them
       willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
 
+      const report = Symbol();
+      willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
+      // Return the cids that no later cids_will_destroy message reported again,
+      // and forget their report.
+      const takeLatest = () =>
+        willDestroyCIDs.filter((cid) => {
+          if (this.destroyReports.get(cid) !== report) return false;
+          this.destroyReports.delete(cid);
+          return true;
+        });
+
       this.pushWithReply(null, "cids_will_destroy", {
         cids: willDestroyCIDs,
       }).then((result) => {
@@ -2822,7 +2836,12 @@ export default class View {
           this.liveSocket.requestDOMUpdate(() => {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
-            let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
+            //
+            // If we reported a cid again in the meantime, the server may have
+            // rendered the component in between, and the reply with that render
+            // may not have arrived yet. The DOM cannot tell us if the component
+            // is gone, so we skip the cid and let the later message decide (#4543).
+            let completelyDestroyCIDs = takeLatest().filter((cid) => {
               return DOM.findComponent(this.id, cid) === null;
             });
 
@@ -2839,6 +2858,7 @@ export default class View {
             }
           });
         } else {
+          takeLatest();
           onError(result, willDestroyCIDs);
         }
       });
