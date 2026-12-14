@@ -491,7 +491,7 @@ describe("Rendered", () => {
       expect(rendered.toString().buffer).not.toContain("data-phx-skip");
       rendered.discard();
       expect(rendered.toString().buffer).not.toContain("data-phx-skip");
-      // the first element is locked
+      // Simulate a lock on the first element.
       rendered.acknowledge(new Set(["m1-123"]));
       expect(rendered.toString().buffer).toBe(
         '<p data-phx-id="m1-123">a</p><p data-phx-id="m2-123" data-phx-skip></p>',
@@ -566,7 +566,7 @@ describe("Rendered", () => {
         [items("a 2"), ["ref", [insert("a")], []]],
         [items("a 3"), ["ref", [insert("a")], []]],
       );
-      // an update keeps the position
+      // Updating an item preserves its position.
       expect(texts).toEqual(["a 3", "b"]);
       expect([...rendered.toString().streams]).toEqual([
         ["ref", [insert("b"), insert("a")], []],

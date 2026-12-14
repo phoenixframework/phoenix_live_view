@@ -26,7 +26,10 @@ import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
 
-// The temporary parent of parked nodes must never match an incoming HTML element.
+// During a patch, we attach `view.parked` so morphdom can find its children by
+// key. Without a key of its own, the container could match an unkeyed <div> in the
+// new HTML and lose its children. A symbol can never match an ID or magic ID,
+// which are always strings.
 const parkedKey = Symbol("parked");
 
 type Stream = Set<any>;
@@ -60,12 +63,12 @@ export default class DOMPatch {
   private afterPhxChildAddedCallbacks: AfterPhxChildAddedCallback[];
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
-  // IDs and magic IDs that are in a locked element on the server
+  // IDs and magic IDs recorded by deferLocked() for updates blocked by a lock.
   private deferredIDs = new Set<string>();
-  // stream operations that delete items in a locked element
+  // Stream operations with pending deletions in locked or parked subtrees.
   private deferredStreams: any[] = [];
-  // IDs of the stream items that this patch already added or updated
-  private handledInserts = new Set<string>();
+  // Maps each insert handled in this patch to whether it created a new item.
+  private handledInserts = new Map<string, boolean>();
 
   constructor(
     view: View,
@@ -239,6 +242,7 @@ export default class DOMPatch {
           if (this.streamComponentRestore[el.id]) {
             morphedEl = this.streamComponentRestore[el.id];
             delete this.streamComponentRestore[el.id];
+            this.handledInserts.set(el.id, false);
             morph(morphedEl, el, true);
           }
 
@@ -290,6 +294,8 @@ export default class DOMPatch {
             return true;
           }
 
+          // Keep the parking container and its children even though the new HTML
+          // omits it.
           if (el === view.parked) {
             return false;
           }
@@ -397,11 +403,15 @@ export default class DOMPatch {
           ) {
             return false;
           }
+          // Defer updates to the locked subtree until the server replies. A nested
+          // LiveView manages its own content, so the parent can still patch its
+          // container attributes.
           if (DOM.isLocked(fromEl) && !DOM.isPhxChild(toEl)) {
             DOM.applyStickyOperations(fromEl);
             this.deferLocked(fromEl, toEl);
-            // Rendered only has the latest items of these containers, so we can't wait
-            // for the ack to add them
+            // Apply append and prepend updates immediately, even under a lock. The
+            // server sends only the new children, and a later diff can overwrite
+            // them before the lock clears.
             const selector = `[${phxUpdate}=append], [${phxUpdate}=prepend]`;
             [toEl, ...DOM.all(toEl, selector)].forEach((to) => {
               const from =
@@ -416,6 +426,8 @@ export default class DOMPatch {
             });
             return false;
           }
+          // Retry deferred deletions before morphdom updates the stream's
+          // children.
           if (
             this.deferredStreams.length > 0 &&
             DOM.isPhxUpdate(fromEl, phxUpdate, [PHX_STREAM])
@@ -473,8 +485,9 @@ export default class DOMPatch {
               );
             }
 
-            // Restoring a parked text input can require a full render. An input
-            // without a server value still carries the user's live value.
+            // When restoring a parked input, morphdom would clear the user's text
+            // if the new HTML omitted the value. Preserve the text unless the
+            // server supplies a value or changes the input type.
             if (
               parkedInputs?.has(fromEl) &&
               DOM.isTextualInput(fromEl) &&
@@ -503,8 +516,7 @@ export default class DOMPatch {
         });
       });
       if (view.parked.hasChildNodes()) {
-        // Include parked nodes in morphdom's keyed lookup so a move
-        // back onto the page reuses the original.
+        // Let morphdom reuse parked nodes by key.
         targetContainer.appendChild(view.parked);
       }
       this.removeStreamItems();
@@ -539,8 +551,8 @@ export default class DOMPatch {
         teleportCount++;
       }
 
-      // Each portal has its own morph and can reclaim parked nodes or defer a
-      // locked destination. Discard leftovers only after all of them have run.
+      // Wait for all portal patches before discarding parked nodes. A portal can
+      // reuse a node or add its ID to `deferredIDs` if its destination is locked.
       this.discardParked();
 
       // check for any teleported elements that are not in the view any more
@@ -561,9 +573,10 @@ export default class DOMPatch {
       });
     });
 
+    // Report deferred roots so Rendered emits them in full next time. Acknowledge
+    // a stream operation only if the patch applied all its deletions and inserts.
     view.acknowledgePatch(
       this.deferredIDs,
-      // the stream operations that are on the page now
       [...this.streams].filter(
         (stream) =>
           !this.deferredStreams.includes(stream) &&
@@ -600,8 +613,7 @@ export default class DOMPatch {
     );
     DOM.dispatchEvent(document, "phx:update");
     added.forEach((el) => this.trackAfterAdded(el));
-    // A stream limit can remove an element after the patch updated it. Such an element is
-    // discarded, so it gets no callback.
+    // Skip callbacks for items that a stream limit removed during this patch.
     updates.forEach((el) => el.isConnected && this.trackAfterUpdated(el));
 
     this.transitionPendingRemoves();
@@ -681,11 +693,14 @@ export default class DOMPatch {
       return;
     }
 
-    if (this.handledInserts.has(child.id)) {
-      // The patch already added or updated the item, and a limit removes it again. It is
-      // not added again, so it is discarded. It can be new, so we don't execute phx-remove.
-      child.remove();
-      this.onNodeDiscarded(child);
+    const isNew = this.handledInserts.get(child.id);
+    if (isNew !== undefined) {
+      // A stream limit removed this item after its insert ran. Discard it now.
+      // Skip phx-remove for new items because the user never saw them.
+      if (isNew || !this.maybePendingRemove(child)) {
+        child.remove();
+        this.onNodeDiscarded(child);
+      }
     } else if (this.streamInserts[child.id]) {
       // we need to store the node if it is actually re-added in the same patch
       // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
@@ -716,7 +731,7 @@ export default class DOMPatch {
     if (streamAt === undefined) {
       return;
     }
-    this.handledInserts.add(el.id);
+    if (!this.handledInserts.has(el.id)) this.handledInserts.set(el.id, isNew);
 
     // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
     this.setStreamRef(el, ref);
@@ -833,14 +848,25 @@ export default class DOMPatch {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
 
-  // The server has new content for a locked element. It is rendered again after the ack.
+  // Record the IDs and magic IDs of content that the lock prevented us from
+  // patching. Rendered uses these IDs to retry skipped updates. We also use them
+  // to preserve nodes moved into the locked subtree and to keep pending stream
+  // inserts queued.
   private deferLocked(fromEl: Element, toEl: Element) {
     this.view.markDeferred(fromEl);
-    // The surrounding template renders the locked element's attributes. Keep
-    // that root eligible for rendering too, even if the element has no magic ID.
+    // Include the nearest enclosing root because its template can set attributes
+    // on the locked element. For example, m1 must render again to update the
+    // button's class.
+    //
+    //     <div data-phx-id="m1">
+    //       <button class={@class} data-phx-ref-lock="1">Save</button>
+    //     </div>
+    //
+    // Rendering m1 in full also forces its ancestors to render, so we only need
+    // the nearest root in the new HTML.
     let outer = toEl.parentElement?.closest(`[${PHX_MAGIC_ID}]`);
-    // Portal contents are morphed separately from their template. Follow the
-    // source back to the rendered root that must emit this subtree on release.
+    // Portal content renders in a separate tree. Follow each portal back to its
+    // source <template> until we find an enclosing root.
     let origin: Element | null = fromEl;
     while (!outer && origin) {
       const src = origin
@@ -850,6 +876,15 @@ export default class DOMPatch {
       outer = origin?.closest(`[${PHX_MAGIC_ID}]`);
     }
     if (outer) this.deferredIDs.add(outer.getAttribute(PHX_MAGIC_ID)!);
+    // Collect IDs from the new subtree, including the locked element itself.
+    //
+    // - Magic IDs: Rendered decides for each root on its own whether to skip it.
+    //   The patch did not apply the roots inside the locked element either. If
+    //   we only deferred `outer`, the next render would skip them.
+    // - Element IDs: park() keeps elements that the server moved into this
+    //   subtree, and a stream operation with an insert in it stays queued.
+    //
+    // Each <template> stores its content in a separate document fragment.
     const visit = (root: Element | DocumentFragment) => {
       const els = DOM.all(root, `[id], [${PHX_MAGIC_ID}], template`);
       if (root instanceof Element) els.unshift(root);
@@ -860,13 +895,12 @@ export default class DOMPatch {
         if (el instanceof HTMLTemplateElement) visit(el.content);
       });
     };
-    // Walk the incoming subtree. It includes IDs whose existing DOM nodes
-    // still live elsewhere on the page and must be kept if the morph removes them.
     visit(toEl);
   }
 
-  // Elements that the server moved into a locked element are parked until the ack. This
-  // keeps their state and their own locks. Returns false if the element can be removed.
+  // Before morphdom removes a node, check whether the server moved it into a
+  // locked subtree. Park it to preserve its state, hooks and locks until we can
+  // insert it at its destination. Return true only if we parked the node itself.
   private park(el: Element): boolean {
     if (this.deferredIDs.size === 0) return false;
     const isDeferred = (el: Element) =>
@@ -876,16 +910,17 @@ export default class DOMPatch {
       parked.appendChild(el);
       return true;
     }
+    // If only descendants moved, park them and let morphdom remove the wrapper.
     DOM.all(el, `[id], [${PHX_MAGIC_ID}]`).forEach((child) => {
-      // it can already be parked together with an element around it
+      // Skip descendants that already moved with a parked ancestor.
       if (isDeferred(child) && el.contains(child)) parked.appendChild(child);
     });
     return false;
   }
 
-  // Removes parked elements that are not part of a locked element any more.
+  // Discard parked nodes that no longer have a locked destination.
   private discardParked() {
-    // a component patch doesn't know the content of other locked elements
+    // A component patch only sees locks within that component.
     if (this.targetCID !== null) return;
     Array.from(this.view.parked.children).forEach((el) => {
       if (!this.park(el)) {
@@ -895,25 +930,34 @@ export default class DOMPatch {
     });
   }
 
-  // The items on the page that a stream operation removes.
+  // Find items to delete in this view. A reset can match items in other LiveViews
+  // because each view assigns its own stream refs.
   private deletedItems([ref, _inserts, deleteIds, reset]): Element[] {
-    return reset !== undefined
-      ? DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`)
-      : deleteIds.map((id) => document.getElementById(id)).filter(Boolean);
+    const items: Element[] =
+      reset !== undefined
+        ? DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`)
+        : deleteIds.map((id) => document.getElementById(id)).filter(Boolean);
+    return items.filter((el) => this.view.ownsElement(el));
   }
 
-  // Called before the morph. Items in a locked element stay for now.
+  // Apply stream deletions before morphdom runs. Save any operations we need to
+  // retry.
   private removeStreamItems() {
     this.deferredStreams = [...this.streams].filter((stream) => {
       const items = this.deletedItems(stream);
+      // If any item is locked or parked, defer the whole operation. Rendered can
+      // only replay complete operations. removeDeferredItems() retries the
+      // deletions during the morph.
       if (items.some((el) => this.view.isFrozen(el))) return true;
+      // Keep nodes that the same operation reinserts.
       items.forEach((el) => this.removeStreamChildElement(el));
       return false;
     });
   }
 
-  // Called during the morph for each stream container that is not locked. The container
-  // could have been in a locked element before.
+  // Retry deletions when morphdom reaches a stream container. The container may
+  // have moved out of a locked or parked subtree, or only an individual item may
+  // be locked. Keep operations that match no items here for a later attempt.
   private removeDeferredItems(container: Element) {
     this.deferredStreams = this.deferredStreams.filter((stream) => {
       const items = this.deletedItems(stream).filter((el) =>
@@ -971,6 +1015,8 @@ export default class DOMPatch {
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
+    // Attach parked nodes to each portal target in turn. morphdom can only match
+    // keys within the subtree it is patching.
     const { parked } = this.view;
     if (parked.hasChildNodes()) portalTarget.appendChild(parked);
     try {

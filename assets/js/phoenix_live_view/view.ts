@@ -107,14 +107,13 @@ export default class View {
   private parent: View | null;
   private ref: number;
   private lastAckRef: number | null;
-  // A move into a locked subtree removes the node from its old position
-  // immediately. Keep the original here so a later patch can reuse its hook,
-  // input state and any lock of its own.
+  // Keep nodes moved into locked subtrees here until we can reinsert them. Reusing
+  // the original nodes preserves hooks, input state and locks.
   readonly parked = document.createElement("div");
-  // whether there are updates for locked elements that are not on the page
+  // Whether a lock prevented this view from applying an update.
   private hasDeferred = false;
-  // Set on release when a lock had deferred content, or after a patch consumes
-  // a stream operation and there is another operation ready for the same ref.
+  // Request a full patch when a lock clears or a stream has more queued
+  // operations.
   private needsPatch = false;
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
@@ -1019,6 +1018,8 @@ export default class View {
     if (!needsPatch && this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
         const cids = this.rendered!.componentCIDs(diff);
+        // Deferred components may have no DOM element to patch yet. Render them
+        // now to queue their stream operations.
         if (this.hasDeferred) {
           cids
             .filter((cid) => !DOM.findComponent(this.id, cid))
@@ -1038,12 +1039,15 @@ export default class View {
     } else if (!isEmpty(diff)) {
       patchAll();
     }
-    // An empty reply can still release deferred content. Each full patch clears
-    // needsPatch. To request another stream pass it must consume a queue head;
-    // encountering a still-locked subtree only sets hasDeferred.
+    // A reply can release a lock without sending a diff. Apply any deferred
+    // updates even if we skipped the patch above.
+    //
+    // Each patch handles one operation per stream. Only request another pass after
+    // removing an operation from a queue, so a blocked stream cannot keep the loop
+    // running.
     while (this.needsPatch) patchAll();
-    // The server can remove components before they are on the page. A patch that removes
-    // their locked element defers nothing, so the previous state counts too.
+    // Check the previous state too. A patch can remove a locked subtree before its
+    // deferred components ever reach the DOM.
     if (needsPatch || hadDeferred || this.hasDeferred) {
       this.maybePushComponentsDestroyed(this.rendered!.allCIDs(), true);
     }
@@ -1078,18 +1082,18 @@ export default class View {
     return childrenAdded;
   }
 
-  // The component is not on the page, or only in a locked element. The next diff can
-  // replace stream items, so they must be rendered once to be added to the buffer.
+  // Render without patching to queue the component's stream operations before the
+  // next diff overwrites them.
   private deferComponent(cid) {
     this.rendered!.componentToString(cid);
     this.rendered!.discard();
   }
 
-  /** The closest locked element, if it belongs to this view. */
+  /** Return the nearest lock if it belongs to this view. */
   private closestLock(el: Element | null): Element | null {
     const lock = el && el.closest(`[${PHX_REF_LOCK}]`);
     if (lock) return this.ownsElement(lock) ? lock : null;
-    // the content of a portal belongs to its template
+    // Follow the portal back to its template to check for enclosing locks.
     const teleported = el && el.closest(`[${PHX_TELEPORTED_SRC}]`);
     return teleported
       ? this.closestLock(
@@ -1098,18 +1102,22 @@ export default class View {
       : null;
   }
 
-  /** Whether the element keeps its content until an ack. */
+  /** Check whether the element is parked or under a lock. */
   isFrozen(el: Element): boolean {
     return this.parked.contains(el) || this.closestLock(el) !== null;
   }
 
-  /** Must be called if an update was not applied to a locked element. */
+  /** Record which view needs a patch when this lock clears. */
   markDeferred(lock: Element) {
     this.hasDeferred = true;
-    // another view can release the lock
+    // Another view may release the lock.
     DOM.putPrivate(lock, PHX_REF_LOCK, this);
   }
 
+  /**
+   * After each patch, DOMPatch reports the IDs and magic IDs of deferred content
+   * and the stream operations it applied.
+   */
   acknowledgePatch(deferredIDs: Set<string>, streams: any[]) {
     this.rendered?.acknowledge(deferredIDs);
     if (this.rendered?.needsPrune()) {
@@ -1678,9 +1686,8 @@ export default class View {
     });
   }
 
-  // Clear the locks first so the reply diff and previously deferred content
-  // reach the page together. An affected view may have no reply diff of its
-  // own. Give it a patch before notifying listeners that the lock is gone.
+  // Release all locks covered by the reply before applying the diff. Patch every
+  // affected view before notifying listeners so they see the latest DOM.
   undoRefs(
     ref,
     phxEvent,
@@ -1708,6 +1715,9 @@ export default class View {
       });
 
     update();
+    // A loading selector can lock an element in another LiveView, as in
+    // JS.push("save", loading: "#nested-input"). That view receives no reply for
+    // this event, so patch it explicitly to apply its deferred updates.
     views.forEach((view) => {
       if (view.needsPatch && !view.isDestroyed()) view.update({}, []);
     });
@@ -2874,12 +2884,11 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Components that are not on the page. With `deferred`, there can be updates for locked
-  // elements that are not on the page yet. Components in them are not missing. Without
-  // it, we don't need to search the rendered tree.
+  // Find components missing from the DOM. If updates are deferred, exclude
+  // components that a later patch can still insert.
   private missingComponents(cids: number[], deferred: boolean): number[] {
     if (cids.length === 0) return cids;
-    // one query for all components instead of one for each
+    // Find all component elements in one query.
     const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
     const shown = new Set(
       [document, this.parked]

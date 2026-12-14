@@ -6,8 +6,8 @@ import {
   stubChannel,
 } from "../test_helpers";
 
-// Elements are locked while they wait for the server to acknowledge an event. The server
-// doesn't change locked elements, and the latest content is shown after the ack.
+// While an element waits for the server to acknowledge an event, the client defers
+// updates to it. Once the lock clears, the client applies the latest content.
 describe("locked elements", () => {
   let socket: LiveSocket;
   let root: HTMLElement;
@@ -193,13 +193,13 @@ describe("locked elements", () => {
           .join("")}</div>`;
       start(html(["a", "a"], ["b", "b"]));
       const ref = lock("#list");
-      // the server sends an existing item after a new one
+      // The server sends a new item followed by an existing item.
       patch(html(["c", "c"], ["a", "a"]));
       expect(find("#list").textContent).toBe(expected);
       ack(ref);
       expect(find("#list").textContent).toBe(expected);
 
-      // the same without a lock
+      // Repeat the update without a lock.
       patch("");
       patch(html(["a", "a"], ["b", "b"]));
       patch(html(["c", "c"], ["a", "a"]));
@@ -428,7 +428,7 @@ describe("locked elements", () => {
     );
     const [a, b] = [find("#a"), find("#b")];
     const ref = lock("#lock");
-    // the unkeyed parent is removed, its children move into the lock
+    // Remove the unkeyed parent and move its children into the locked subtree.
     patch('<div id="lock"><div id="a"><b id="b">1</b></div></div>');
     expect(find("#x")).toBeNull();
     expect(b.parentElement).toBe(a);
@@ -463,7 +463,7 @@ describe("locked elements", () => {
     });
     const ref = lock("#lock");
     update({ 0: { 0: "1", 1: { 0: "1" } } });
-    // the next patch would skip both if they were on the page
+    // The next patch would skip both roots if their updates had been applied.
     update({ 1: "1" });
     expect(find("#lock").className).toBe("0 phx-click-loading");
     expect(find("#lock > i").textContent).toBe("0");
@@ -475,7 +475,7 @@ describe("locked elements", () => {
 
   test("keep text that is typed into a locked form after an update", () => {
     start("");
-    // the server doesn't send the input again, see data-phx-skip
+    // Later diffs omit the input, so Rendered can mark it with data-phx-skip.
     update({
       0: "0",
       1: { s: ['<input id="input">'], r: 1 },
@@ -515,7 +515,8 @@ describe("locked elements", () => {
         ...inserts.map(([id, text]) => ({ 0: id, 1: text })),
         kc: inserts.length,
       },
-      // the latest insert is first, but the entries are in insert order
+      // Insert metadata lists the newest item first. Entries follow insertion
+      // order.
       stream: [
         "items",
         inserts
@@ -529,7 +530,7 @@ describe("locked elements", () => {
       Array.from(find("#items").children)
         .map((li) => `${li.id}:${li.textContent}`)
         .join(" ");
-    // the list is in a locked element
+    // The locked element contains the list.
     const startList = (inserts: Insert[]) => {
       start("");
       update({
@@ -664,6 +665,86 @@ describe("locked elements", () => {
         expect(items()).toBe("c:1 a:0");
         expect(calls).toEqual(destroyed);
       });
+
+      // Collect the IDs of items that ran phx-remove.
+      const startRemove = () => {
+        start("");
+        const remove = JSON.stringify([
+          ["dispatch", { event: "removed", bubbles: true }],
+        ]);
+        update({
+          0: {
+            ...stream([
+              ["a", "0"],
+              ["b", "0"],
+            ]),
+            s: ['<li id="', `" phx-remove='${remove}'>`, "</li>"],
+          },
+          s: ['<ul id="items" phx-update="stream">', "</ul>"],
+        });
+        const removed: string[] = [];
+        root.addEventListener("removed", (e) =>
+          removed.push((e.target as Element).id),
+        );
+        return removed;
+      };
+
+      test("executes phx-remove if it was on the page", () => {
+        const removed = startRemove();
+        update({
+          0: stream([
+            ["b", "1"],
+            ["c", "1", 0, 2],
+          ]),
+        });
+        expect(items()).toBe("c:1 a:0");
+        expect(removed).toEqual(["b"]);
+      });
+
+      test("doesn't execute phx-remove if it is new", () => {
+        const removed = startRemove();
+        update({
+          0: stream([
+            ["c", "1", 0, 2],
+            ["d", "1", 0, 2],
+            ["e", "1", 0, 2],
+          ]),
+        });
+        expect(items()).toBe("e:1 d:1");
+        expect(removed).toContain("a");
+        expect(removed).not.toContain("c");
+      });
+    });
+
+    // Each LiveView numbers streams from zero, so nested views can reuse a ref.
+    test("ignore the items of a nested LiveView with the same stream ref", () => {
+      start("");
+      const child =
+        '<div id="child" data-phx-session="child" data-phx-parent-id="root" data-phx-root-id="root"></div>';
+      update({
+        0: { ...stream([]), s: LI },
+        1: "0",
+        s: [
+          '<ul id="items" phx-update="stream">',
+          `</ul><div id="lock">${child}</div><p>`,
+          "</p>",
+        ],
+      });
+      const childView: any = socket.getViewByEl(find("#child"));
+      stubChannel(childView);
+      childView.onJoin({
+        rendered: {
+          0: { ...stream([["x", "0"]]), s: LI },
+          s: ['<ul id="child-items" phx-update="stream">', "</ul>"],
+        },
+        liveview_version: socket.version(),
+      });
+      lock("#lock");
+      update({ 0: stream([["c", "1"]], [], true) });
+      expect(items()).toBe("c:1");
+      expect(find("#child-items").children).toHaveLength(1);
+      // The patch applied the reset, so the next render should omit it.
+      expect(view.rendered.streams.size).toBe(0);
     });
 
     test("update a list immediately if it moves out of the lock", () => {
@@ -704,7 +785,7 @@ describe("locked elements", () => {
       update({ 1: { 0: { 0: stream([["b", "1"]]) } } });
       expect(items()).toBe("a:0");
       const ref = lock("#lock");
-      // the unkeyed parent is removed
+      // Remove the unkeyed parent.
       update({ 0: list([]), 1: "" });
       ack(ref);
       expect(find("#lock > #list > #items")).not.toBeNull();
@@ -768,11 +849,11 @@ describe("locked elements", () => {
       const ref = lock("#lock");
       const query = jest.spyOn(document, "querySelector");
       const walk = jest.spyOn(view.rendered, "reachableCIDs");
-      // the update for the button is deferred, so all components are checked
+      // The deferred button update triggers a check of all components.
       update({ 1: "1" });
       expect(query).not.toHaveBeenCalled();
       ack(ref);
-      // without deferred updates, the rendered tree is not searched
+      // With no deferred updates, the view skips the tree traversal.
       update({ 0: { k: { kc: 0 } } });
       expect(pushed).toEqual([cids]);
       expect(query).not.toHaveBeenCalled();

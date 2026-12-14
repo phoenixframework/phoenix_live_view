@@ -2,9 +2,9 @@ import { Socket } from "phoenix";
 import LiveSocket from "phoenix_live_view/live_socket";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-// Rendered remembers the magic IDs of the content that is on the page, to skip it in the
-// next render. It can't tell when a root is replaced, so it prunes the IDs when their
-// number has doubled.
+// Rendered tracks applied roots by magic ID so it can skip unchanged content.
+// Replacing a root can leave a stale ID. Once the set exceeds the pruning
+// threshold, Rendered drops IDs that are no longer in use.
 describe("magic IDs of roots that don't exist any more", () => {
   let socket: LiveSocket;
   let root: HTMLElement;
@@ -80,7 +80,7 @@ describe("magic IDs of roots that don't exist any more", () => {
     for (let i = 1; i <= 1100; i++) view.update(update(i), []);
     const applied: Set<string> = view.rendered.applied;
     expect(applied.size).toBeLessThan(200);
-    // the content on the page can still be skipped
+    // Pruning preserves the IDs of roots still in the DOM.
     onPage().forEach((id) => expect(applied).toContain(id));
   });
 

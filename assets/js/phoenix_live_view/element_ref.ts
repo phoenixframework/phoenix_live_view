@@ -47,8 +47,13 @@ export default class ElementRef {
   // public
 
   /**
-   * Returns functions that dispatch the undo events. They must be called after the updates
-   * that were deferred because of the lock are on the page.
+   * Clear any lock and loading state resolved by `ref`. Return callbacks that
+   * dispatch `phx:undo-lock` and `phx:undo-loading`.
+   *
+   * Clear all locks before applying the reply and deferred updates so the patch
+   * can update every affected element. Run the callbacks after the patch so
+   * listeners see the latest DOM. For example, uploads read input attributes on
+   * `phx:undo-lock`.
    */
   maybeUndo(ref, phxEvent): Array<() => void> {
     const events: Array<() => void> = [];

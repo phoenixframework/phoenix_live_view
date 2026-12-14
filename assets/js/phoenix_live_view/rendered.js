@@ -21,7 +21,221 @@ import { RenderingBuffer } from "./rendered/buffer";
 import { modifyRoot } from "./rendered/modify_root";
 import { logError } from "./diagnostics";
 
-// `applied` is not pruned below this size
+// # The rendered tree
+//
+// The server sends a full template once, then sends diffs. Rendered merges each
+// diff into a tree and generates the HTML that DOMPatch applies to the page.
+//
+// For example, the server splits <p class={@class}>{@text}</p> into static
+// fragments (`s`) and dynamic values (numeric keys).
+//
+//     {s: ['<p class="', '">', "</p>"], 0: "info", 1: "Hello"}
+//
+// A later diff of {1: "Bye"} changes only the text. Inserting the dynamic values
+// between the static fragments produces <p class="info">Bye</p>.
+//
+// A dynamic value can take several forms.
+//
+// - A string contains text or HTML.
+// - A nested template has its own static fragments. A diff with `s` replaces
+//   the template. A diff without `s` updates it in place.
+// - A comprehension shares static fragments across items, for example
+//   {k: {0: {...}, 1: {...}, kc: 2}, s: [...]}. The count `kc` gives the number
+//   of items. Each numeric key in `k` holds one item's dynamic values.
+//   In a diff, an object updates the item at the same index, a number gives
+//   its previous index, and [index, changes] moves and updates the item.
+// - A number identifies a LiveComponent by its component ID (CID). The tree
+//   stores component templates by CID at the top level, as in {c: {1: {...}}}.
+//
+// Templates can share static fragments through `p`, with `s` as an index into `p`.
+// The flag `r: 1` marks a template or component with a single root element. The
+// `stream` key marks a streamed comprehension.
+//
+// At the top level of a diff, `t`, `e` and `r` carry the page title, events and
+// event reply. The method extract() removes them before the merge.
+//
+// # Skipping unchanged roots
+//
+// We call a template with a single root element a root. This includes most
+// function components and all LiveComponents. On the first render, Rendered
+// assigns each root a "magic ID".
+//
+//     <p data-phx-id="m2-phx-F1">...</p>
+//     <div data-phx-id="c1-phx-F1" data-phx-component="1" data-phx-view="phx-F1">...</div>
+//
+// When the DOM already contains the latest content, Rendered can emit an empty
+// element with the same magic ID.
+//
+//     <p data-phx-id="m2-phx-F1" data-phx-skip></p>
+//
+// DOMPatch uses the magic ID to find the existing element. The data-phx-skip
+// attribute tells it to leave the element and its children unchanged.
+//
+// # Locks
+//
+// When an element pushes an event, the view locks it until the server replies
+// to that event. A click on this button adds the lock and the loading class.
+//
+//     <button phx-click="save" class="phx-click-loading" data-phx-ref-lock="4">
+//
+// Other patches can arrive before the reply, for example from handle_info or
+// from the reply to an earlier event. The server rendered them before it handled
+// the click. They must not replace the loading state of the button, or the text
+// that the user typed into a locked form. DOMPatch therefore leaves a locked
+// element and its children unchanged. It defers the update until the lock
+// clears.
+//
+// # Applied and deferred roots
+//
+// Because of locks, rendering a root does not guarantee that the patch applied
+// it. We track the two steps separately so we do not lose updates.
+//
+// 1. mergeDiff() removes changed roots from `applied`.
+// 2. toString() or componentToString() skips a root only if its magic ID is in
+//    `applied` and all its descendants can be skipped. It records the magic IDs
+//    of roots rendered in full in `emitted`.
+// 3. DOMPatch applies the HTML and reports which updates it deferred.
+// 4. acknowledge() adds the IDs in `emitted` to `applied`, excluding deferred
+//    roots.
+//
+// For example, root m1 contains a counter and a button. The user clicked the
+// button, so the button is locked.
+//
+//     <div data-phx-id="m1-phx-F1">
+//       <p>1</p>
+//       <button class="idle phx-click-loading" data-phx-ref-lock="4">
+//         Save
+//       </button>
+//     </div>
+//
+// Before the server replies to the click, a diff from handle_info changes the
+// counter to 2 and the class to "busy".
+//
+// 1. mergeDiff() removes m1 from `applied`.
+// 2. toString() renders m1 in full and adds it to `emitted`.
+//
+//        <div data-phx-id="m1-phx-F1">
+//          <p>2</p>
+//          <button class="busy">Save</button>
+//        </div>
+//
+// 3. DOMPatch updates the counter. It leaves the locked button unchanged and
+//    reports m1 as deferred. The page now contains:
+//
+//        <div data-phx-id="m1-phx-F1">
+//          <p>2</p>
+//          <button class="idle phx-click-loading" data-phx-ref-lock="4">
+//            Save
+//          </button>
+//        </div>
+//
+// 4. acknowledge() leaves m1 out of `applied`.
+//
+// The reply to the click contains no changes to m1. The view removes the lock
+// and patches again. Since m1 is not in `applied`, toString() renders it in
+// full again, and DOMPatch sets the class to "busy". The patch defers nothing,
+// so acknowledge() adds m1 to `applied`. Later renders can emit the empty
+// element:
+//
+//     <div data-phx-id="m1-phx-F1" data-phx-skip></div>
+//
+// If step 4 had added m1 to `applied`, the render after the reply would already
+// emit the empty element, and the button would keep the class "idle".
+//
+// A root counts as applied unless DOMPatch reports it as deferred. We do not
+// use the opposite rule and acknowledge only the roots that morphdom visits.
+// Morphdom also stops without a lock, for example at phx-update="ignore" and at
+// a <template>. The roots inside would never be acknowledged, and a root that
+// is not in `applied` renders in full on every patch, together with all its
+// enclosing roots.
+//
+// When a root leaves the DOM, revoke() removes its ID from `applied`.
+//
+// # Streams
+//
+// The DOM holds the current stream items. The rendered tree only needs pending
+// changes. A diff includes `stream: [ref, inserts, deleteIds, reset]` and the
+// inserted items as comprehension entries.
+//
+// Rendering moves the operation and its entries into a queue keyed by stream ref.
+// Each patch tries the first operation in each queue. If a lock blocks an
+// operation, the next render retries it. Once DOMPatch confirms the update,
+// acknowledgeStream() removes the operation from the queue.
+//
+// For example, a list shows item A. The list pushed an event, for example with
+// phx-viewport-bottom, so it is locked.
+//
+//     <ul id="items" phx-update="stream" data-phx-ref-lock="4">
+//       <li id="a">A</li>
+//     </ul>
+//
+// Three diffs arrive before the server replies to the event.
+//
+// 1. The first diff inserts B with `stream: ["0", [["b", -1, null, false]], []]`.
+//    The stream has the ref "0". Each insert is [id, at, limit, updateOnly].
+//    This one adds the item with the ID "b" at the end (-1), without a limit,
+//    and also if the item is not on the page yet (updateOnly is false). The
+//    list of deleted IDs is empty. There is no fourth element, so the diff does
+//    not reset the stream.
+//
+//    toString() queues the operation and renders its item.
+//
+//        queue: [insert B]
+//        <ul id="items" phx-update="stream"><li id="b">B</li></ul>
+//
+//    DOMPatch leaves the locked list unchanged and does not confirm the
+//    operation, so the operation stays in the queue.
+//
+// 2. The second diff inserts C. One patch can apply both inserts, so
+//    mergeStream() adds C to the queued operation.
+//
+//        queue: [insert B and C]
+//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
+//
+// 3. The third diff deletes A. A patch runs deletions before inserts, so merging
+//    would change the order. The deletion becomes a second operation. toString()
+//    renders the first operation again.
+//
+//        queue: [insert B and C], [delete A]
+//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
+//
+// The page still shows only A. When the reply clears the lock, the view patches
+// twice.
+//
+// 4. toString() renders the first operation again.
+//
+//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
+//
+//    DOMPatch inserts B and C and confirms the operation. acknowledgeStream()
+//    removes it and reports that the queue holds another operation.
+//
+//        queue: [delete A]
+//
+//    The page now contains:
+//
+//        <ul id="items" phx-update="stream">
+//          <li id="a">A</li>
+//          <li id="b">B</li>
+//          <li id="c">C</li>
+//        </ul>
+//
+// 5. The view patches again. toString() renders the list without items and
+//    passes on the deletion.
+//
+//        <ul id="items" phx-update="stream"></ul>
+//
+//    DOMPatch removes A and confirms the operation.
+//
+//        queue: empty
+//
+//    The page now contains:
+//
+//        <ul id="items" phx-update="stream">
+//          <li id="b">B</li>
+//          <li id="c">C</li>
+//        </ul>
+
+// Avoid scanning the DOM to prune small sets.
 const MIN_PRUNE_SIZE = 1000;
 
 /** @internal */
@@ -41,21 +255,18 @@ export default class Rendered {
     this.viewId = viewId;
     this.rendered = {};
     this.magicId = 0;
-    // A render can reach a locked subtree even though the DOM patch will leave
-    // it alone. Only magic IDs confirmed by a patch are eligible for data-phx-skip.
-    // Merging a change or removing its DOM node revokes that confirmation.
+    // Magic IDs of roots whose latest content has been applied.
     this.applied = new Set();
-    // the size of `applied` at which it is pruned the next time, see needsPrune()
+    // Prune when the number of applied IDs exceeds this threshold.
     this.pruneAt = MIN_PRUNE_SIZE;
-    // Roots emitted in full by this render. After the patch, acknowledge() adds
-    // the ones that reached the DOM to applied. A discarded render confirms none.
+    // Magic IDs of roots rendered in full during this render.
     this.emitted = new Set();
-    // stream operations that are not on the page yet, by stream ref; there is more than
-    // one if the stream is in a locked element
+    // Pending operations grouped by stream ref. A lock can delay several
+    // operations.
     this.streams = new Map();
-    // Running count of roots emitted in full and pending stream operations emitted.
-    // Each ancestor compares two readings taken during its own render, so the
-    // counter can keep increasing across siblings, components and later renders.
+    // Count full root renders and stream operations. Each root compares the count
+    // before and after rendering its children. If it changed, skipping the root
+    // would drop a descendant's update, even across component boundaries.
     this.emitCount = 0;
     this.bufferClass = bufferClass;
     // The first merge is the join: everything is new, nothing is a change.
@@ -70,8 +281,8 @@ export default class Rendered {
 
   toString() {
     const result = this.recursiveToString(this.rendered, {}, null);
-    // A full traversal visits every reachable stream, even under a skippable
-    // root. A queued ref absent here belongs to a stream the server removed.
+    // A full render visits all reachable streams, even inside skippable roots.
+    // Drop queues for streams the server removed.
     const refs = new Set([...result.streams].map(([ref]) => ref));
     this.streams.forEach((_, ref) => refs.has(ref) || this.streams.delete(ref));
     return result;
@@ -109,8 +320,8 @@ export default class Rendered {
   }
 
   /**
-   * Must be called after the HTML was applied to the page. Everything in `deferred` is
-   * rendered again the next time, because it is part of a locked element.
+   * After DOMPatch applies the HTML, mark fully rendered roots as applied. Leave
+   * deferred roots out so the next render retries them.
    */
   acknowledge(deferred) {
     this.emitted.forEach((id) => {
@@ -119,23 +330,29 @@ export default class Rendered {
     this.emitted.clear();
   }
 
+  /**
+   * Return all known component IDs. The server can remove a deferred component
+   * before it reaches the DOM, so the view cannot rely on DOM removal callbacks
+   * alone.
+   */
   allCIDs() {
     return Object.keys(this.rendered[COMPONENTS]).map(Number);
   }
 
-  // Whether we told the server that the component was removed.
+  // Avoid sending cids_will_destroy twice for the same component. The server can
+  // still restore it before pruneCIDs() runs.
   isReported(cid) {
     return !!this.rendered[COMPONENTS][cid]?.reported;
   }
 
   markReported(cid) {
-    // we are racing a component destroy, it could not exist
+    // The component may already have been destroyed.
     if (this.rendered[COMPONENTS][cid]) {
       this.rendered[COMPONENTS][cid].reported = true;
     }
   }
 
-  /** Returns whether there is another operation, which needs another patch. */
+  /** Remove the applied operation and return whether another patch is needed. */
   acknowledgeStream(ref) {
     const [_applied, ...rest] = this.streams.get(ref) || [];
     if (rest.length > 0) {
@@ -146,31 +363,43 @@ export default class Rendered {
     return rest.length > 0;
   }
 
-  /** Must be called for HTML that is not applied to the page. */
+  /**
+   * Must be called for HTML that is not applied to the page. It forgets the roots
+   * that the render recorded in `emitted`. Otherwise the next acknowledge() would
+   * add them to `applied`, and later renders would skip them although the page
+   * never received their content.
+   *
+   * (The only caller is View.deferComponent(). It renders a component in a locked
+   * element only to move its stream operations into the queue.)
+   */
   discard() {
     this.emitted.clear();
   }
 
-  /** Must be called when an element is removed from the page. */
+  /**
+   * Force a full render next time. Call this when a diff changes a root or when
+   * its element leaves the DOM. If the root returns, a skip marker alone cannot
+   * restore its content.
+   */
   revoke(magicId) {
     this.applied.delete(magicId);
   }
 
   /**
-   * `applied` can keep magic IDs that no root has any more. If the server replaces a root,
-   * the new root gets a new magic ID. The old one is only revoked if its element is
-   * removed, but an element with an ID is updated in place. The same is true for content
-   * that never reached the page, as in `phx-update="ignore"`.
+   * A replacement root gets a new magic ID. If morphdom reuses the element by DOM
+   * ID, no removal callback revokes the old magic ID. Ignored content can also
+   * leave stale IDs in `applied`.
    *
-   * Returns true if the set has doubled since it was pruned the last time.
+   * Prune once the set exceeds both the minimum size and twice its size after the
+   * last pruning.
    */
   needsPrune() {
     return this.applied.size > this.pruneAt;
   }
 
   /**
-   * Forgets the magic IDs that are not in `onPage`. It is safe to forget one that is still
-   * in use: its root is rendered in full the next time, instead of being skipped.
+   * Drop IDs absent from `onPage`. Dropping an ID still in use only costs an extra
+   * full render of that root.
    */
   prune(onPage) {
     this.applied.forEach((id) => onPage.has(id) || this.applied.delete(id));
@@ -178,8 +407,12 @@ export default class Rendered {
   }
 
   /**
-   * All components in the tree and in pending stream items. The tree doesn't contain
-   * stream items that are on the page.
+   * Return component IDs reachable from the tree or queued stream entries. A
+   * deferred component can still appear in a later patch, so the view must check
+   * reachability before reporting it as removed.
+   *
+   * Check the DOM first. Components in stream items already on the page may no
+   * longer appear in the tree.
    */
   reachableCIDs() {
     const cids = new Set();
@@ -189,7 +422,8 @@ export default class Rendered {
         cids.add(rendered);
         visit(this.rendered[COMPONENTS][rendered]);
       } else if (isObject(rendered)) {
-        // dynamics have numeric keys
+        // Follow numeric keys for dynamic values and KEYED for comprehension
+        // entries.
         for (const key in rendered) {
           if (key === KEYED || /^\d+$/.test(key)) visit(rendered[key]);
         }
@@ -522,36 +756,49 @@ export default class Rendered {
       }),
     );
 
+    // A stream operation reaches the page in two steps.
+    //
+    // 1. Queue: move a new operation from the tree into `this.streams`, together
+    //    with the items it inserts. The tree only keeps `streamRef`, which
+    //    later renders use to find the queue.
+    // 2. Emit: put the first queued operation into the output. It can be the new
+    //    operation or an older one that a patch could not apply. It stays in
+    //    the queue until acknowledgeStream() removes it.
+    //
+    // Every operation takes both steps, also when no lock is involved.
     if (rendered[STREAM]) {
       const stream = rendered[STREAM];
       const [ref, _inserts, deleteIds, reset] = stream;
       rendered.streamRef = ref;
+      // Queue the new operation with the items it inserts.
       if (entries.length > 0 || deleteIds.length > 0 || reset) {
         // a reset replaces everything before it
         const operations = (!reset && this.streams.get(ref)) || [];
         const last = operations[operations.length - 1];
+        // Merge consecutive operations when one patch can apply both.
         if (!last || !this.mergeStream(last, stream, entries)) {
           operations.push({ stream, entries });
         }
         this.streams.set(ref, operations);
-        // A stream diff supplies rows for this operation. The DOM holds the
-        // earlier rows. Keep this operation's entries and templates in the
-        // queue so the next diff can replace the comprehension's entries.
+        // Clear the entries so the next diff cannot merge unrelated items into
+        // them.
         rendered[KEYED] = { [KEYED_COUNT]: 0 };
       }
       delete rendered[STREAM];
     }
     if (this.streams.has(rendered.streamRef)) {
-      // Emit only the head. DOMPatch acknowledges it once applied. A lock
-      // leaves it at the head so a later render can emit the same operation.
+      // Emit the first queued operation: pass it on to DOMPatch and render its
+      // items in place of the entries from the tree, which step 1 cleared.
+      // Later operations wait for the next patch. Increment emitCount so
+      // enclosing roots include this update.
       const [next] = this.streams.get(rendered.streamRef);
       output.streams.add(next.stream);
       entries = next.entries;
       this.emitCount++;
     }
 
-    // Entries are not bracketed by enter/exit, so they are opened explicitly
-    // for the buffer to descend into the right part of the diff.
+    // Entries have no enter/exit calls. Open each entry explicitly so the buffer
+    // writes to the correct index in the diff.
     entries.forEach(({ item, statics, templates }, i) => {
       output.buffer.beginKeyedEntry(i);
       this.dynamicsToBuffer(item, statics, templates, output);
@@ -559,17 +806,18 @@ export default class Rendered {
     });
   }
 
-  // Adds a stream operation to the previous one, so both need only one patch. Returns false
-  // if they can't be merged. We only handle the two most common cases.
+  // Try to combine two stream operations into one patch. Return false if they need
+  // separate patches.
   mergeStream(last, [_ref, inserts, deleteIds], entries) {
     const [ref, lastInserts, ...rest] = last.stream;
-    // a patch deletes items before it inserts others
+    // Merging would run these deletions before the previous inserts.
     if (deleteIds.length > 0) return false;
 
     // 1. all items are different
     const lastIds = lastInserts.map(([id]) => id);
     if (!inserts.some(([id]) => lastIds.includes(id))) {
-      // the latest insert is first, but the entries are in insert order
+      // Insert metadata lists the newest item first. Entries follow insertion
+      // order.
       last.stream = [ref, [...inserts, ...lastInserts], ...rest];
       last.entries = [...last.entries, ...entries];
       return true;
@@ -581,9 +829,10 @@ export default class Rendered {
     const canReplace =
       inserts.length === 1 &&
       entries.length === 1 &&
-      // the template can filter items, then we don't know the entry of an insert
+      // If the template filtered items, we cannot match inserts to entries by
+      // index.
       lastInserts.length === last.entries.length &&
-      // a limit could have removed the item
+      // a limit could have removed the earlier item
       [...inserts, ...lastInserts].every(([, , limit]) => limit === null) &&
       lastInserts[index][3] === updateOnly;
     if (canReplace) last.entries[lastIds.length - 1 - index] = entries[0];
