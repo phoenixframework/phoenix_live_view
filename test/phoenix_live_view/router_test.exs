@@ -100,7 +100,7 @@ defmodule Phoenix.LiveView.RouterTest do
       [{id, session_token, static_token}] = TreeDOM.find_live_views(tree)
 
       assert {:ok, socket} = ChannelTest.connect(Socket, %{}, connect_info: %{session: %{}})
-      %Phoenix.Socket{transport: {ChannelTest, sup}} = socket
+      %Phoenix.Socket{private: %{phoenix_test_supervisor: sup}} = socket
 
       message = %Phoenix.Socket.Message{
         event: "phx_join",

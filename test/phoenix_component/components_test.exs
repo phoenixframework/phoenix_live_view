@@ -319,12 +319,14 @@ defmodule Phoenix.LiveView.ComponentsTest do
              ) == ~X|<p class="&lt;script&gt;alert(&#39;nice try&#39;);&lt;/script&gt;"></p>|
     end
 
-    test "escapes attribute names" do
+    test "raises on invalid attribute names" do
       assigns = %{}
 
-      assert t2h(
-               ~H|<.dynamic_tag tag_name="p" {%{"<script>alert('nice try');</script>" => ""}}></.dynamic_tag>|
-             ) == ~X|<p &lt;script&gt;alert(&#39;nice try&#39;);&lt;/script&gt;=""></p>|
+      assert_raise ArgumentError, ~r/expected attribute name/, fn ->
+        t2h(
+          ~H|<.dynamic_tag tag_name="p" {%{"<script>alert('nice try');</script>" => ""}}></.dynamic_tag>|
+        )
+      end
     end
 
     test "with empty inner block" do
