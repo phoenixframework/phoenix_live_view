@@ -48,17 +48,17 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     end
   end
 
-  def finalize(_tokens, file, {:comment, line, column}, source) do
+  def finalize(_tokens, file, {{:comment, line, column}, _braces}, source, _trim_leading) do
     message = "expected closing `-->` for comment"
     meta = %{line: line, column: column}
     raise_syntax_error!(message, meta, %{source: source, file: file, indentation: 0})
   end
 
-  def finalize(tokens, _file, _cont, _source) do
+  def finalize(tokens, _file, _cont, _source, trim_leading) do
     tokens
-    |> strip_text_token_fully()
+    |> strip_text_token_fully(trim_leading)
     |> Enum.reverse()
-    |> strip_text_token_fully()
+    |> strip_text_token_fully(trim_leading)
   end
 
   @doc """
@@ -92,8 +92,8 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   * `text` - The content to be tokenized.
   * `meta` - A keyword list with `:line` and `:column`. Both must be integers.
   * `tokens` - A list of tokens.
-  * `cont` - An atom that is `:text`, `:style`, or `:script`, or a tuple
-    {:comment, line, column}.
+  * `cont` - A pair of the current context and the curly interpolation state.
+    The context is `:text`, `:style`, `:script`, or `{:comment, line, column}`.
   * `state` - The tokenizer state that must be initiated by `Tokenizer.init/4`
 
   ### Examples
@@ -110,15 +110,17 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
          {:tag, "section", [], %{column: 1, line: 1}}
        ], {:text, :enabled}}
   """
-  def tokenize(text, meta, tokens, cont, state) do
+  def tokenize(text, meta, tokens, {context, braces}, state) do
     line = Keyword.get(meta, :line, 1)
     column = Keyword.get(meta, :column, 1)
 
-    case cont do
-      {:text, braces} -> handle_text(text, line, column, [], tokens, %{state | braces: braces})
+    state = %{state | braces: braces}
+
+    case context do
+      :text -> handle_text(text, line, column, [], tokens, state)
       :style -> handle_style(text, line, column, [], tokens, state)
       :script -> handle_script(text, line, column, [], tokens, state)
-      {:comment, _, _} -> handle_comment(text, line, column, [], tokens, state)
+      {:comment, _, _} = opening -> handle_comment(text, line, column, [], tokens, state, opening)
     end
   end
 
@@ -141,8 +143,26 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   end
 
   defp handle_text("<!--" <> rest, line, column, buffer, acc, state) do
+    # The formatter needs separate nodes for the surrounding text and each
+    # comment, even when one EEx text chunk spans several comments.
+    {buffer, acc} =
+      if state[:split_comments] do
+        {[], text_to_acc(buffer, acc, line, column, state.context)}
+      else
+        {buffer, acc}
+      end
+
     state = update_in(state.context, &[:comment_start | &1])
-    handle_comment(rest, line, column + 4, ["<!--" | buffer], acc, state)
+
+    handle_comment(
+      rest,
+      line,
+      column + 4,
+      ["<!--" | buffer],
+      acc,
+      state,
+      {:comment, line, column}
+    )
   end
 
   defp handle_text("</" <> rest, line, column, buffer, acc, state) do
@@ -227,8 +247,8 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     handle_script(rest, line, column + 1, [char_or_bin(c) | buffer], acc, state)
   end
 
-  defp handle_script(<<>>, line, column, buffer, acc, _state) do
-    ok(text_to_acc(buffer, acc, line, column, []), :script)
+  defp handle_script(<<>>, line, column, buffer, acc, state) do
+    ok(text_to_acc(buffer, acc, line, column, []), {:script, state.braces})
   end
 
   ## handle_style
@@ -239,7 +259,7 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
       | text_to_acc(buffer, acc, line, column, [])
     ]
 
-    handle_text(rest, line, column + 9, [], acc, state)
+    handle_text(rest, line, column + byte_size("</style>"), [], acc, state)
   end
 
   defp handle_style("\r\n" <> rest, line, _column, buffer, acc, state) do
@@ -254,22 +274,26 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     handle_style(rest, line, column + 1, [char_or_bin(c) | buffer], acc, state)
   end
 
-  defp handle_style(<<>>, line, column, buffer, acc, _state) do
-    ok(text_to_acc(buffer, acc, line, column, []), :style)
+  defp handle_style(<<>>, line, column, buffer, acc, state) do
+    ok(text_to_acc(buffer, acc, line, column, []), {:style, state.braces})
   end
 
   ## handle_comment
 
-  defp handle_comment(rest, line, column, buffer, acc, state) do
+  defp handle_comment(rest, line, column, buffer, acc, state, opening) do
     case handle_comment(rest, line, column, buffer, state) do
       {:text, rest, line, column, buffer} ->
-        state = update_in(state.context, &[:comment_end | &1])
-        handle_text(rest, line, column, buffer, acc, state)
+        if state[:split_comments] do
+          acc = text_to_acc(buffer, acc, line, column, [:comment_end | state.context])
+          handle_text(rest, line, column, [], acc, %{state | context: []})
+        else
+          state = update_in(state.context, &[:comment_end | &1])
+          handle_text(rest, line, column, buffer, acc, state)
+        end
 
       {:ok, line_end, column_end, buffer} ->
         acc = text_to_acc(buffer, acc, line_end, column_end, state.context)
-        # We do column - 4 to point to the opening <!--
-        ok(acc, {:comment, line, column - 4})
+        ok(acc, {opening, state.braces})
     end
   end
 
@@ -403,8 +427,11 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
       [{:tag, "style", _, _} | _] = acc ->
         handle_style(rest, line, column + 1, [], acc, state)
 
-      acc ->
-        handle_text(rest, line, column + 1, [], acc, push_braces(state))
+      [{:tag, _, _, %{closing: :void}} | _] = acc ->
+        handle_text(rest, line, column + 1, [], acc, state)
+
+      [{_, _, attrs, _} | _] = acc ->
+        handle_text(rest, line, column + 1, [], acc, push_braces(state, attrs))
     end
   end
 
@@ -455,14 +482,6 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
         acc = put_attr(acc, name, attr_meta, value)
         maybe_warn_missing_attr_space(value, text, line, column, state)
 
-        state =
-          if name == "phx-no-curly-interpolation" and state.braces == :enabled and
-               not script_or_style?(acc) do
-            %{state | braces: 0}
-          else
-            state
-          end
-
         handle_maybe_tag_open_end(text, line, column, acc, state)
 
       {:error, message, column} ->
@@ -484,9 +503,6 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   end
 
   defp maybe_warn_missing_attr_space(_value, _text, _line, _column, _state), do: :ok
-
-  defp script_or_style?([{:tag, name, _, _} | _]) when name in ~w(script style), do: true
-  defp script_or_style?(_), do: false
 
   ## handle_root_attribute
 
@@ -728,8 +744,14 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
   defp trim_context([:comment_end, :comment_start | [_ | _] = rest]), do: trim_context(rest)
   defp trim_context(rest), do: Enum.reverse(rest)
 
-  defp push_braces(%{braces: :enabled} = state), do: state
-  defp push_braces(%{braces: braces} = state), do: %{state | braces: braces + 1}
+  # Only tags with a matching closing tag introduce a new interpolation scope.
+  defp push_braces(%{braces: :enabled} = state, attrs) do
+    if List.keymember?(attrs, "phx-no-curly-interpolation", 0),
+      do: %{state | braces: 1},
+      else: state
+  end
+
+  defp push_braces(%{braces: braces} = state, _attrs), do: %{state | braces: braces + 1}
 
   defp pop_braces(%{braces: :enabled} = state), do: state
   defp pop_braces(%{braces: 1} = state), do: %{state | braces: :enabled}
@@ -754,10 +776,29 @@ defmodule Phoenix.LiveView.TagEngine.Tokenizer do
     [{type, name, attrs, meta} | acc]
   end
 
-  defp strip_text_token_fully(tokens) do
+  # Only HTML whitespace may be discarded. String.trim/1 also removes
+  # non-breaking spaces and other visible Unicode spacing characters.
+  @html_whitespace @space_chars ++ ~c"\r\n"
+
+  def trim(text), do: text |> trim_leading() |> trim_trailing()
+
+  def trim_leading(<<char, rest::binary>>) when char in @html_whitespace, do: trim_leading(rest)
+  def trim_leading(text), do: text
+
+  def trim_trailing(text), do: trim_trailing(text, byte_size(text))
+
+  defp trim_trailing(text, size) do
+    if size > 0 and :binary.at(text, size - 1) in @html_whitespace do
+      trim_trailing(text, size - 1)
+    else
+      binary_part(text, 0, size)
+    end
+  end
+
+  defp strip_text_token_fully(tokens, trim_leading) do
     with [{:text, text, _} | rest] <- tokens,
-         "" <- String.trim_leading(text) do
-      strip_text_token_fully(rest)
+         "" <- trim_leading.(text) do
+      strip_text_token_fully(rest, trim_leading)
     else
       _ -> tokens
     end

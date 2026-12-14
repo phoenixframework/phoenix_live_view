@@ -250,6 +250,21 @@ defmodule Phoenix.LiveView.HTMLEngineTest do
            """) == "<div>{:pre}<style>{css}</style>{:post}</div>"
   end
 
+  test "void and self-closing tags do not change the surrounding interpolation scope" do
+    assert render("<div phx-no-curly-interpolation><br>{:inside}</div>{:outside}") ==
+             "<div><br>{:inside}</div>outside"
+
+    assert render("<input phx-no-curly-interpolation>{:outside}") == "<input>outside"
+    assert render("<span phx-no-curly-interpolation />{:outside}") == "<span></span>outside"
+  end
+
+  test "keeps interpolation disabled across EEx inside comments, scripts and styles" do
+    for inner <- ["<!-- <%= :a %> -->", "<script><%= :a %></script>", "<style><%= :a %></style>"] do
+      rendered = render("<div phx-no-curly-interpolation>#{inner}{:inside}</div>{:outside}")
+      assert String.ends_with?(rendered, "{:inside}</div>outside")
+    end
+  end
+
   test "handles string attributes" do
     assert render("""
            Hello <div name="my name" phone="111">text</div>

@@ -2,6 +2,7 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
   use ExUnit.Case, async: true
 
   alias Phoenix.LiveView.HTMLFormatter
+  alias Phoenix.LiveView.TagEngine.Tokenizer.ParseError
 
   defp assert_formatter_output(input, expected, dot_formatter_opts \\ []) do
     dot_formatter_opts =
@@ -25,8 +26,155 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     assert second_pass == code
   end
 
+  test "formats script and style bodies consistently before interpolations" do
+    assert_formatter_output("<script>a</script>{@x}", "<script>\n  a\n</script>\n{@x}\n")
+
+    assert_formatter_output("<style>a</style><%= @x %>", "<style>\n  a\n</style>\n{@x}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "preserves multiline scripts and styles followed directly by text" do
+    for tag <- ["script", "style"] do
+      assert_formatter_output(
+        "<p><#{tag}>s\nt</#{tag}>z</p>",
+        "<p>\n  <#{tag}>s\nt</#{tag}>z\n</p>\n"
+      )
+    end
+  end
+
+  test "preserves the start of a style following another style" do
+    assert_formatter_output(
+      "<style></style><style>\nö\n\nÄ</style>p",
+      "<style>\n</style><style>\nö\n\nÄ</style>p\n"
+    )
+  end
+
+  test "does not expose an embedded EEx opener during curly migration" do
+    assert_formatter_doesnt_change(~S(<%= "<%" %>) <> "\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+
+    assert_formatter_doesnt_change(~S(<%= "before <% after" %>) <> "\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "does not migrate a trailing backslash that would escape the closing brace" do
+    assert_formatter_output("<%=#\\%>", "<%= #\\ %>\n", migrate_eex_to_curly_interpolation: true)
+  end
+
+  test "keeps the newline between a trailing backslash comment and a closing brace" do
+    assert_formatter_doesnt_change("{x\n# c \\\n}\n")
+    assert_formatter_doesnt_change("{# c \\\n}\n")
+    assert_formatter_doesnt_change("{x\n# c \\\n  }\n")
+    assert_formatter_output("{x\n# c\n}", "{x\n# c}\n")
+  end
+
+  test "keeps comments that balance braces in place" do
+    assert_formatter_doesnt_change(~S(<p class={"{" # }}></p>) <> "\n")
+    assert_formatter_doesnt_change(~S({"{" # }}) <> "\n")
+
+    assert_formatter_output(~S(<%= "{" # }%>), ~S({"{" # }}) <> "\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "reports malformed EEx and HTML comments as parse errors" do
+    for {input, message} <- [
+          {"<%", "expected closing"},
+          {"<!--<%\n%>d", "1:1: expected closing `-->` for comment"},
+          {"<div><%= if true do %></div>", "unexpected closing tag </div>"},
+          {"<div><%= if true do %><% else %></div>", "unexpected closing tag </div>"},
+          {"<%do%>", "without closing EEx block"},
+          {"<%if true do%><%else%>", "without closing EEx block"},
+          {"<!--<%do%>--><%end%>", "expected closing `-->` for comment"}
+        ] do
+      error = assert_raise ParseError, fn -> HTMLFormatter.format(input, []) end
+      assert Exception.message(error) =~ message
+    end
+  end
+
+  test "reports unexpected closing tags inside EEx using their original names" do
+    for tag <- ["div", ".foo", ":bar", "br"] do
+      error =
+        assert_raise ParseError, fn ->
+          HTMLFormatter.format("<%= if true do %></#{tag}><% end %>", [])
+        end
+
+      assert error.description =~ "unexpected closing tag </#{tag}> inside EEx block"
+      if tag == "br", do: assert(error.description =~ "void tag")
+    end
+  end
+
+  test "reports script and style closing tags inside an open EEx block" do
+    for tag <- ["script", "style"] do
+      error =
+        assert_raise ParseError, fn ->
+          HTMLFormatter.format("<#{tag}><%= if @a do %></#{tag}>", [])
+        end
+
+      assert error.description =~ "unexpected closing tag </#{tag}> inside EEx block"
+    end
+  end
+
+  test "reports tags left open across EEx clauses" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("<%= if true do %><div><% else %></div><% end %>", [])
+      end
+
+    assert error.description == "end of EEx clause reached without closing tag for <div>"
+  end
+
+  test "locates an interrupted comment at its opening delimiter" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("\n  <!-- <%= if true do %> --><% end %>", file: "page.heex")
+      end
+
+    assert {error.file, error.line, error.column} == {"page.heex", 2, 3}
+  end
+
+  test "trims only HTML whitespace around text" do
+    assert_formatter_output("<p> \u00A0x\u00A0 </p>", "<p>\u00A0x\u00A0</p>\n")
+    assert_formatter_doesnt_change("<p>\u00A0</p>\n")
+    assert_formatter_doesnt_change("\u00A0\n")
+    assert_formatter_doesnt_change("<b> \u2003x\u2003 </b>\n")
+    assert_formatter_doesnt_change("\u00A0<!-- comment -->\u00A0\n")
+  end
+
+  test "normalizes whitespace in a single pass" do
+    assert_formatter_output("<style>/\r</style>", "<style>\n  /\n</style>\n")
+    assert_formatter_output("<b> x\n\n\n  </b>", "<b>\n  x\n</b>\n")
+    assert_formatter_output("<b>\n x </b>", "<b>\n  x\n</b>\n")
+    assert_formatter_output("<b> x {foo} y\n\n  </b>", "<b>\n  x {foo} y\n</b>\n")
+    assert_formatter_output("\n\n<!---->\n\n", "<!---->\n")
+    assert_formatter_output("<div></div> {}", "<div></div>\n{}\n")
+    assert_formatter_output("<div> x</div><!---->", "<div>x</div>\n<!---->\n")
+  end
+
+  test "keeps blank lines between nodes with CRLF line endings" do
+    assert_formatter_output("<p>x</p>\r\n\r\n<p>y</p>\r\n", "<p>x</p>\n\n<p>y</p>\n")
+  end
+
+  test "ignores blank lines at the edges of a block containing a comment with EEx" do
+    assert_formatter_output("\n\n<!-- <%= @a %> -->", "<!-- <%= @a %> -->\n")
+
+    assert_formatter_output(
+      "<div>\n\n<!-- <%= @a %> -->\n\n</div>",
+      "<div>\n  <!-- <%= @a %> -->\n</div>\n"
+    )
+  end
+
+  test "does not move a trailing backslash comment and migrate on a second pass" do
+    assert_formatter_doesnt_change("<%= foo # x \\ %>\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "errors on invalid HTML" do
-    assert_raise Phoenix.LiveView.TagEngine.Tokenizer.ParseError,
+    assert_raise ParseError,
                  ~r/end of template reached without closing tag for <style>/,
                  fn -> assert_formatter_doesnt_change("<style>foo") end
   end
@@ -454,6 +602,54 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "only migrates EEx where curly interpolation is enabled" do
+    assert_formatter_output(
+      """
+      <div phx-no-curly-interpolation>
+        <%= @first %>
+        <p><%= @second %></p>
+      </div>
+      <p><%= @third %></p>
+      """,
+      """
+      <div phx-no-curly-interpolation>
+        <%= @first %>
+        <p><%= @second %></p>
+      </div>
+      <p>{@third}</p>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "migrates after void and self-closing tags without leaking interpolation scope" do
+    assert_formatter_output(
+      "<input phx-no-curly-interpolation><%= @x %>",
+      "<input phx-no-curly-interpolation />{@x}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+
+    assert_formatter_output(
+      "<div phx-no-curly-interpolation><br><%= @a %></div><%= @b %>",
+      "<div phx-no-curly-interpolation><br><%= @a %></div>{@b}\n",
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "respects disabled interpolation across nested EEx and components" do
+    assert_formatter_doesnt_change(
+      """
+      <.foo phx-no-curly-interpolation>
+        <!-- <%= @a %> -->
+        <%= if @show do %>
+          <%= @b %>
+        <% end %>
+      </.foo>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
   test "migrates from eex to curly braces" do
     input = """
       <section>
@@ -629,6 +825,26 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
       </p>
       """,
       line_length: 10
+    )
+  end
+
+  test "does not accumulate line breaks between preserved inline text and a block" do
+    assert_formatter_doesnt_change("<b> x <div>y</div></b>\n")
+    assert_formatter_doesnt_change("<b><div>y</div> x </b>\n")
+    assert_formatter_doesnt_change("<b> x\n<div>y</div>\nx </b>\n")
+  end
+
+  test "does not add another space before preserved inline text" do
+    assert_formatter_output("<b> <i>y</i> x </b>", "<b><i>y</i> x </b>\n")
+    assert_formatter_doesnt_change("<b><br /> x </b>\n")
+    assert_formatter_doesnt_change("<b><i>y</i>x </b>\n")
+  end
+
+  test "keeps trailing text with the last inline tag when they fit on a new line" do
+    assert_formatter_output("<i>y</i> <b>z</b> x", "<i>y</i>\n<b>z</b> x\n", line_length: 12)
+
+    assert_formatter_output("<br /> <i>y</i> \u00A0", "<br />\n<i>y</i> \u00A0\n",
+      line_length: 12
     )
   end
 
@@ -2008,6 +2224,24 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     )
   end
 
+  test "phx-no-format skips indentation and custom formatters for scripts and styles" do
+    defmodule UnexpectedTagFormatter do
+      def render_tag(_, _), do: raise("unexpected tag formatter call")
+    end
+
+    for tag <- ["script", "style"] do
+      input = "<#{tag} phx-no-format>\n   a\n    b\n\n</#{tag}>\n"
+      assert_formatter_doesnt_change(input)
+      assert_formatter_doesnt_change(input, tag_formatters: %{tag => UnexpectedTagFormatter})
+      assert_formatter_doesnt_change("<#{tag} phx-no-format></#{tag}>\n")
+
+      assert_formatter_doesnt_change(
+        "<div>\n  <#{tag} phx-no-format>\n<%= @x %>\n  </#{tag}>\n</div>\n",
+        migrate_eex_to_curly_interpolation: true
+      )
+    end
+  end
+
   test "respect interpolation when phx-no-format is present" do
     assert_formatter_doesnt_change("""
     <title data-prefix={@prefix} data-default={@default} data-suffix={@suffix} phx-no-format>{@prefix}{render_present(render_slot(@inner_block), @default)}{@suffix}</title>
@@ -2327,6 +2561,49 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
     """)
   end
 
+  test "keeps text next to an inline tag when a comment follows" do
+    assert_formatter_doesnt_change("<i>y</i>w<!-- c -->\n")
+    assert_formatter_doesnt_change("<div>\n</div>w<!-- c -->\n")
+  end
+
+  test "indents text and comments independently while preserving EEx" do
+    assert_formatter_output(
+      "<div>\n<div>\n<!-- a -->\ntext\n<!-- <%= @b %> -->\n</div>\n</div>",
+      """
+      <div>
+        <div>
+          <!-- a -->
+          text
+          <!-- <%= @b %> -->
+        </div>
+      </div>
+      """,
+      migrate_eex_to_curly_interpolation: true
+    )
+  end
+
+  test "reports the opening of the interrupted comment after a complete comment" do
+    error =
+      assert_raise ParseError, fn ->
+        HTMLFormatter.format("<%= if @a do %><!-- <%= @a %> --><!-- <% end %> -->", [])
+      end
+
+    assert {error.line, error.column} == {1, 34}
+  end
+
+  test "preserves EEx in adjacent HTML comments while migrating expressions outside" do
+    for comments <- [
+          "<!-- <%= a %> --><!-- <%= b %> -->",
+          "<!-- plain --><!-- <%= b %> -->",
+          "<!-- <%= a %> -->\n<!-- plain -->\n<!-- <%= b %> -->",
+          "<!-- <%= a %> --><!-- <%= b %> --><!-- <%= c %> -->"
+        ] do
+      assert_formatter_output(comments <> "\n<%= outside %>", comments <> "\n{outside}\n",
+        migrate_eex_to_curly_interpolation: true
+      )
+    end
+  end
+
   test "handle multiple HTML comments with EEx vars" do
     assert_formatter_doesnt_change("""
     <!--
@@ -2359,6 +2636,25 @@ defmodule Phoenix.LiveView.HTMLFormatterTest do
       <hr />
     <% end %>
     """)
+  end
+
+  test "keeps literal strings as expressions in special attributes" do
+    assert_formatter_doesnt_change(~S"""
+    <div :if={"plain"}></div>
+    <div :for={x <- @xs} :key={"k"}></div>
+    """)
+  end
+
+  test "keeps string expressions that require Elixir or HTML escaping" do
+    assert_formatter_doesnt_change(~S"""
+    <p title={"a\nb"}></p>
+    <p title={"a\\b"}></p>
+    <p title={"&amp;"}></p>
+    <p title={"<x>"}></p>
+    <p title={"it's"}></p>
+    """)
+
+    assert_formatter_output(~S(<p title={"plain"}></p>), ~S(<p title="plain"></p>) <> "\n")
   end
 
   test "doesn't flatten strings containing double quotes (#3336)" do

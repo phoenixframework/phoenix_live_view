@@ -262,7 +262,8 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   In case you don't want part of your HTML to be automatically formatted.
   You can use the special `phx-no-format` attribute so that the formatter will
-  skip the element block. Note that this attribute will not be rendered.
+  skip the element block. For scripts and styles, this also skips custom
+  `:tag_formatters`. Note that this attribute will not be rendered.
 
   Therefore:
 
@@ -281,6 +282,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   alias Phoenix.LiveView.HTMLAlgebra
   alias Phoenix.LiveView.TagEngine.Parser
+  alias Phoenix.LiveView.TagEngine.Tokenizer
   alias Phoenix.LiveView.TagEngine.Tokenizer.ParseError
 
   # Default line length to be used in case nothing is specified in the `.formatter.exs` options.
@@ -319,8 +321,10 @@ defmodule Phoenix.LiveView.HTMLFormatter do
         source
         |> Parser.parse(
           tag_handler: Phoenix.LiveView.HTMLEngine,
-          file: "nofile",
+          file: Keyword.get(opts, :file, "nofile"),
           skip_macro_components: true,
+          trim_leading: &Tokenizer.trim_leading/1,
+          split_comments: true,
           prune_text_after_slots: false,
           process_buffer: &process_buffer/1
         )
@@ -349,7 +353,9 @@ defmodule Phoenix.LiveView.HTMLFormatter do
 
   # Buffer processing callback for Parser - handles preserve mode propagation and text metadata
   defp process_buffer([{:text, text, meta} | rest]) do
-    rest = may_set_preserve_on_block(rest, text)
+    # Comments are formatted as separate blocks, even when adjacent to a tag.
+    rest =
+      if String.starts_with?(text, "<!--"), do: rest, else: may_set_preserve_on_block(rest, text)
 
     meta =
       meta
@@ -376,7 +382,7 @@ defmodule Phoenix.LiveView.HTMLFormatter do
          text
        ) do
     mode =
-      if String.trim_leading(text) != "" and :binary.first(text) not in ~c"\s\t\n\r" do
+      if text != "" and :binary.first(text) not in ~c"\s\t\n\r\f" do
         :preserve
       else
         Map.get(meta, :mode, :normal)
@@ -386,6 +392,11 @@ defmodule Phoenix.LiveView.HTMLFormatter do
   end
 
   defp may_set_preserve_on_block(buffer, _text), do: buffer
+
+  # Script and style already force a break before the next interpolation.
+  defp set_preserve_on_block([{:block, :tag, name, _, _, _, _} | _] = buffer)
+       when name in ["script", "style"],
+       do: buffer
 
   # Set preserve on block when it is immediately followed by interpolation.
   defp set_preserve_on_block([{:block, type, name, attrs, block, meta, close_meta} | rest]) do
@@ -406,34 +417,14 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     rescue
       _ -> counter
     else
-      char when char in [?\s, ?\t] -> count_newlines_until_text(binary, counter, pos + inc, inc)
-      ?\n -> count_newlines_until_text(binary, counter + 1, pos + inc, inc)
-      _ -> counter
-    end
-  end
+      char when char in [?\s, ?\t, ?\r, ?\f] ->
+        count_newlines_until_text(binary, counter, pos + inc, inc)
 
-  defp leading_whitespace(binary) do
-    binary_part(binary, 0, count_leading_whitespace(binary, 0))
-  end
+      ?\n ->
+        count_newlines_until_text(binary, counter + 1, pos + inc, inc)
 
-  defp count_leading_whitespace(<<char, rest::binary>>, count) when char in ~c"\s\t\n\r",
-    do: count_leading_whitespace(rest, count + 1)
-
-  defp count_leading_whitespace(_rest, count),
-    do: count
-
-  defp trailing_whitespace(binary) do
-    trailing_whitespace(binary, byte_size(binary) - 1, 0)
-  end
-
-  defp trailing_whitespace(binary, pos, len) do
-    try do
-      :binary.at(binary, pos)
-    rescue
-      _ -> binary_part(binary, byte_size(binary) - len, len)
-    else
-      char when char in [?\s, ?\t, ?\n, ?\r] -> trailing_whitespace(binary, pos - 1, len + 1)
-      _ -> binary_part(binary, byte_size(binary) - len, len)
+      _ ->
+        counter
     end
   end
 
@@ -453,58 +444,20 @@ defmodule Phoenix.LiveView.HTMLFormatter do
   # Group text nodes with :comment_start/:comment_end context into {:html_comment, block}
   defp reduce_html_comments([], acc), do: Enum.reverse(acc)
 
-  # Single node that is both comment start and end
+  # With split_comments, a complete comment occupies one token unless
+  # interrupted by EEx. Keep each comment in preserve mode independently.
   defp reduce_html_comments(
          [{:text, text, %{context: [:comment_start, :comment_end]}} | rest],
          acc
        ) do
-    # Split leading/trailing whitespace into separate text nodes when they
-    # contain intentional blank lines (2+ newlines). This lets the normal
-    # blank line handling in block_to_algebra produce clean empty lines
-    # without trailing whitespace.
-    leading = leading_whitespace(text)
-    leading_newlines = count_newlines_before_text(leading)
-
-    acc =
-      if leading_newlines > 1 do
-        meta = %{
-          newlines_before_text: leading_newlines,
-          newlines_after_text: count_newlines_after_text(leading)
-        }
-
-        [{:text, leading, meta} | acc]
-      else
-        acc
-      end
-
-    comment_meta = %{newlines_before_text: 0, newlines_after_text: 0}
-    comment = {:html_comment, [{:text, String.trim(text), comment_meta}]}
-    acc = [comment | acc]
-
-    trailing = trailing_whitespace(text)
-    trailing_newlines = count_newlines_before_text(trailing)
-
-    acc =
-      if trailing_newlines > 1 do
-        meta = %{
-          newlines_before_text: trailing_newlines,
-          newlines_after_text: count_newlines_after_text(trailing)
-        }
-
-        [{:text, trailing, meta} | acc]
-      else
-        acc
-      end
-
-    reduce_html_comments(rest, acc)
+    reduce_html_comments(rest, [{:html_comment, [{:text, text, %{}}]} | acc])
   end
 
-  # Comment start - begin accumulating comment content
   defp reduce_html_comments(
-         [{:text, text, %{context: [:comment_start]}} | rest],
+         [{:text, text, %{comment_location: location}} | rest],
          acc
        ) do
-    collect_comment(rest, [{:text, String.trim_leading(text), %{}}], acc)
+    collect_comment(rest, [{:text, text, %{}}], acc, location)
   end
 
   # Regular node - pass through
@@ -512,25 +465,26 @@ defmodule Phoenix.LiveView.HTMLFormatter do
     reduce_html_comments(rest, [node | acc])
   end
 
-  # Collect comment content until we hit comment_end
   defp collect_comment(
-         [{:text, text, %{context: [:comment_end | _rest]}} | rest],
+         [{:text, text, %{context: [:comment_end]}} | rest],
          comment_buffer,
-         acc
+         acc,
+         _location
        ) do
-    meta = %{
-      newlines_before_text: count_newlines_before_text(text),
-      newlines_after_text: count_newlines_after_text(text)
-    }
-
-    end_text = {:text, String.trim_trailing(text), meta}
-    block = Enum.reverse([end_text | comment_buffer])
-    comment = {:html_comment, block}
-    reduce_html_comments(rest, [comment | acc])
+    block = Enum.reverse([{:text, text, %{}} | comment_buffer])
+    reduce_html_comments(rest, [{:html_comment, block} | acc])
   end
 
-  defp collect_comment([node | rest], comment_buffer, acc) do
-    collect_comment(rest, [node | comment_buffer], acc)
+  defp collect_comment([], _comment_buffer, _acc, location) do
+    raise ParseError,
+      file: location.file,
+      line: location.line,
+      column: location.column,
+      description: "expected closing `-->` for comment in the same EEx block"
+  end
+
+  defp collect_comment([node | rest], comment_buffer, acc, location) do
+    collect_comment(rest, [node | comment_buffer], acc, location)
   end
 
   # Handle block tags - add mode and recursively augment children
@@ -549,7 +503,11 @@ defmodule Phoenix.LiveView.HTMLFormatter do
         {augment_nodes(children, state), Map.put(meta, :mode, :normal)}
       end
 
-    maybe_format_tag({:block, type, name, attrs, children, meta, close_meta}, state)
+    if mode == :preserve and List.keymember?(attrs, "phx-no-format", 0) do
+      {:block, type, name, attrs, children, meta, close_meta}
+    else
+      maybe_format_tag({:block, type, name, attrs, children, meta, close_meta}, state)
+    end
   end
 
   # Recursively augment eex_block children
