@@ -4742,6 +4742,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.pendingDiffs = [];
       this.pendingForms = /* @__PURE__ */ new Set();
       this.activeUploaders = /* @__PURE__ */ new Set();
+      this.destroyReports = /* @__PURE__ */ new Map();
       this.redirect = false;
       this.href = null;
       this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -6826,12 +6827,20 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       };
       if (willDestroyCIDs.length > 0) {
         willDestroyCIDs.forEach((cid) => this.rendered.resetRender(cid));
+        const report = Symbol();
+        willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
+        const takeLatest = () => willDestroyCIDs.filter((cid) => {
+          if (this.destroyReports.get(cid) !== report)
+            return false;
+          this.destroyReports.delete(cid);
+          return true;
+        });
         this.pushWithReply(null, "cids_will_destroy", {
           cids: willDestroyCIDs
         }).then((result) => {
           if (result.type === "ok") {
             this.liveSocket.requestDOMUpdate(() => {
-              let completelyDestroyCIDs = willDestroyCIDs.filter((cid) => {
+              let completelyDestroyCIDs = takeLatest().filter((cid) => {
                 return dom_default.findComponent(this.id, cid) === null;
               });
               if (completelyDestroyCIDs.length > 0) {
@@ -6847,6 +6856,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
               }
             });
           } else {
+            takeLatest();
             onError(result, willDestroyCIDs);
           }
         });
