@@ -3,6 +3,8 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   import Inspect.Algebra, except: [format: 2]
 
+  alias Phoenix.LiveView.TagEngine.Tokenizer
+
   @languages ~w(style script)
 
   # Reference for all inline elements so that we can tell the formatter to not
@@ -85,11 +87,20 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
       |> to_algebra(context)
       |> maybe_force_unfit()
 
-    Enum.reduce(tail, {head, type, doc}, fn next_node, {prev_node, prev_type, prev_doc} ->
+    acc = {head, type, doc, length(tail)}
+
+    Enum.reduce(tail, acc, fn next_node, {prev_node, prev_type, prev_doc, remaining} ->
       {next_type, next_doc} =
         next_node
         |> to_algebra(context)
         |> maybe_force_unfit()
+
+      # Spaces between a block and an expression become a line break.
+      # Treat them like the newline the next formatting pass will see.
+      next_type =
+        if prev_type == :block and text?(next_node) and next_doc == empty(),
+          do: :newline,
+          else: next_type
 
       doc =
         cond do
@@ -98,7 +109,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
               if next_doc == empty() do
                 ""
               else
-                inline_break(prev_node, next_node)
+                inline_break(prev_node, next_node, remaining == 1)
               end
 
             concat([prev_doc, on_break, next_doc])
@@ -131,6 +142,13 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
             # Therefore, this checks whether the previous or next token is not text
             # and, if it is text, whether it contains whitespace.
             cond do
+              match?({:html_comment, _}, prev_node) and match?({:html_comment, _}, next_node) ->
+                concat([prev_doc, next_doc])
+
+              # Preserved text already includes the separator, even across a block boundary.
+              text_preserve?(prev_node) or text_preserve?(next_node) ->
+                concat([prev_doc, next_doc])
+
               text_ends_with_space?(prev_node) or text_starts_with_space?(next_node) ->
                 concat([prev_doc, break(""), next_doc])
 
@@ -142,13 +160,13 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
             end
         end
 
-      {next_node, next_type, doc}
+      {next_node, next_type, doc, remaining - 1}
     end)
     |> elem(2)
     |> group()
   end
 
-  defp inline_break(prev_node, next_node) do
+  defp inline_break(prev_node, next_node, last?) do
     cond do
       # We do not insert breaks when preserving.
       # We may insert spaces though if both sides are text.
@@ -159,6 +177,14 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         else
           ""
         end
+
+      # Preserved text already includes its leading whitespace.
+      text_preserve?(next_node) and text_starts_with_space?(next_node) ->
+        ""
+
+      # Trailing text can stay with the last inline tag when it fits on its line.
+      last? and tag_block?(prev_node) and text?(next_node) ->
+        flex_break(" ")
 
       # If we have a block followed by anything that is not a tag,
       # we force a break.
@@ -184,7 +210,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp text?({:text, _, _}), do: true
   defp text?(_), do: false
 
-  @codepoints ~c"\s\n\r\t"
+  @codepoints ~c"\s\n\r\t\f"
 
   defp text_starts_with_space?({:text, text, _meta}) when text != "",
     do: :binary.first(text) in @codepoints
@@ -216,40 +242,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
        when name in @languages do
     children = block_to_algebra(block, %{context | mode: :preserve})
 
-    # Convert the whole block to text as there are no
-    # tags inside script/style, only text and EEx blocks.
-    lines =
-      children
-      |> Inspect.Algebra.format(:infinity)
-      |> IO.iodata_to_binary()
-      |> String.split(["\r\n", "\n"])
-      |> Enum.drop_while(&(String.trim_leading(&1) == ""))
-
-    indentation =
-      lines
-      |> Enum.map(&count_indentation(&1, 0))
-      |> Enum.min(fn -> :infinity end)
-      |> case do
-        :infinity -> 0
-        min -> min
-      end
-
-    doc =
-      case lines do
-        [] ->
-          line()
-
-        _ ->
-          text =
-            lines
-            |> Enum.map(&remove_indentation(&1, indentation))
-            |> text_to_algebra(0, [])
-
-          case meta do
-            %{mode: :preserve} -> text
-            _ -> concat(nest(concat(line(), text), 2), line())
-          end
-      end
+    doc = if meta.mode == :preserve, do: children, else: format_language(children)
 
     group =
       concat([format_tag_open(name, attrs, context), doc, "</#{name}>"])
@@ -355,11 +348,18 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   end
 
   defp to_algebra({:eex, text, %{opt: opt} = meta}, context) do
+    migrate? = context.migrate and opt == ~c"=" and not Map.get(meta, :no_curly, false)
+
     cond do
       context.mode == :preserve ->
         {:inline, concat(["<%#{opt} ", text, " %>"])}
 
-      context.migrate and opt == ~c"=" and safe_to_migrate?(text, 0) ->
+      # A trailing backslash would escape the closing brace. Keep the comment
+      # in place so a second pass cannot migrate the expression either.
+      migrate? and String.ends_with?(text, "\\") ->
+        {:inline, concat(["<%= ", text, " %>"])}
+
+      migrate? and safe_to_migrate?(text, 0) ->
         to_algebra({:body_expr, text, meta}, context)
 
       true ->
@@ -372,7 +372,19 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     if context.mode == :preserve do
       {:inline, concat(["{", text, "}"])}
     else
-      doc = expr_to_code_algebra(text, meta, context.opts)
+      {quoted, comments} = expr_to_quoted(text, meta, context.opts)
+
+      # Removing the final newline after a comment ending in a backslash
+      # would escape the closing brace.
+      keep_newline? = comments != [] and String.ends_with?(String.trim_trailing(text), "\\")
+
+      doc =
+        if not keep_newline? and safe_to_move_comments?(comments) do
+          quoted_to_code_algebra(quoted, comments, context.opts)
+        else
+          string(text)
+        end
+
       {:inline, concat(["{", doc, "}"])}
     end
   end
@@ -399,9 +411,42 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         {:inline,
          text
          |> String.split(["\r\n", "\n"])
-         |> Enum.map(&String.trim/1)
+         |> Enum.map(&Tokenizer.trim/1)
          |> Enum.drop_while(&(&1 == ""))
          |> text_to_algebra(0, [])}
+    end
+  end
+
+  defp format_language(children) do
+    # Convert the whole block to text as there are no
+    # tags inside script/style, only text and EEx blocks.
+    lines =
+      children
+      |> Inspect.Algebra.format(:infinity)
+      |> IO.iodata_to_binary()
+      |> String.split(["\r\n", "\n", "\r"])
+      |> Enum.drop_while(&(Tokenizer.trim_leading(&1) == ""))
+
+    indentation =
+      lines
+      |> Enum.map(&count_indentation(&1, 0))
+      |> Enum.min(fn -> :infinity end)
+      |> case do
+        :infinity -> 0
+        min -> min
+      end
+
+    case lines do
+      [] ->
+        line()
+
+      _ ->
+        text =
+          lines
+          |> Enum.map(&remove_indentation(&1, indentation))
+          |> text_to_algebra(0, [])
+
+        concat(nest(concat(line(), text), 2), line())
     end
   end
 
@@ -505,11 +550,10 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp render_attribute({attr, {:expr, value, meta}, _}, _formatters, opts) do
     case expr_to_quoted(value, meta, opts) do
       {{:__block__, meta, [string]} = block, []} when is_binary(string) ->
-        has_quotes? = String.contains?(string, "\"")
-        delimiter = Keyword.get(meta, :delimiter)
-
-        if has_quotes? or delimiter == "\"\"\"" do
-          # don't try to flatten heredocs or strings with quotes
+        # Special attributes require expressions. For other attributes,
+        # flattening must preserve both Elixir and HTML escaping.
+        if String.starts_with?(attr, ":") or meta[:delimiter] == "\"\"\"" or
+             String.contains?(string, ["\\", "\"", "'", "&", "<", ">"]) do
           group(concat(["#{attr}={", quoted_to_code_algebra(block, [], opts), "}"]))
         else
           # attr={"foo"} -> attr="foo"
@@ -524,12 +568,16 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
         group(concat(["#{attr}={", expr, "}"]))
 
       {quoted, comments} ->
-        expr =
-          break("")
-          |> concat(quoted_to_code_algebra(quoted, comments, opts))
-          |> nest(2)
+        if safe_to_move_comments?(comments) do
+          expr =
+            break("")
+            |> concat(quoted_to_code_algebra(quoted, comments, opts))
+            |> nest(2)
 
-        group(concat(["#{attr}={", expr, concat(break(""), "}")]))
+          group(concat(["#{attr}={", expr, concat(break(""), "}")]))
+        else
+          concat(["#{attr}={", string(value), "}"])
+        end
     end
   end
 
@@ -590,7 +638,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   def classify_leading(text), do: classify_leading(text, :spaces)
 
-  def classify_leading(<<char, rest::binary>>, mode) when char in [?\s, ?\t],
+  def classify_leading(<<char, rest::binary>>, mode) when char in [?\s, ?\t, ?\f, ?\r],
     do: classify_leading(rest, mode)
 
   def classify_leading(<<?\n, rest::binary>>, _), do: classify_leading(rest, :newline)
@@ -601,13 +649,17 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp maybe_force_unfit(doc), do: doc
 
   defp trim_block_newlines(block, inline?) do
+    # Decide whether both edges can stay inline before preserving either one.
+    inline? =
+      inline? and not match?({:text, _, %{newlines_after_text: n}} when n > 0, List.last(block))
+
     {tail, first_force?} =
       pop_head_if_only_spaces_or_newlines(block, inline?, :newlines_before_text)
 
     {block, last_force?} =
       tail
       |> Enum.reverse()
-      |> pop_head_if_only_spaces_or_newlines(inline?, :newlines_after_text)
+      |> pop_head_if_only_spaces_or_newlines(inline? and not first_force?, :newlines_after_text)
 
     force? = if Enum.empty?(block), do: false, else: first_force? or last_force?
 
@@ -622,7 +674,7 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
     force? = Map.fetch!(meta, newlines_key) > 0
 
     cond do
-      String.trim_leading(text) == "" ->
+      Tokenizer.trim_leading(text) == "" ->
         {tail, force?}
 
       inline? and not force? and whitespace_around?(text, newlines_key) ->
@@ -637,8 +689,8 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
 
   defp pop_head_if_only_spaces_or_newlines(block, _inline?, _where), do: {block, false}
 
-  defp cleanup_extra_spaces(text, :newlines_before_text), do: " " <> String.trim_leading(text)
-  defp cleanup_extra_spaces(text, :newlines_after_text), do: String.trim_trailing(text) <> " "
+  defp cleanup_extra_spaces(text, :newlines_before_text), do: " " <> Tokenizer.trim_leading(text)
+  defp cleanup_extra_spaces(text, :newlines_after_text), do: Tokenizer.trim_trailing(text) <> " "
 
   defp whitespace_around?(text, :newlines_before_text), do: :binary.first(text) in ~c"\s\t"
   defp whitespace_around?(text, :newlines_after_text), do: :binary.last(text) in ~c"\s\t"
@@ -653,6 +705,14 @@ defmodule Phoenix.LiveView.HTMLAlgebra do
   defp remove_indentation(<<?\s, rest::binary>>, indent), do: remove_indentation(rest, indent - 1)
   defp remove_indentation(rest, _indent), do: rest
 
+  # The Elixir formatter can move trailing comments above the expression.
+  # HEEx counts braces even in comments, so moving one can close the expression early.
+  defp safe_to_move_comments?(comments) do
+    Enum.all?(comments, &safe_to_migrate?(&1.text, 0))
+  end
+
+  # EEx would tokenize the embedded opener again outside the original EEx tag.
+  defp safe_to_migrate?("<%" <> _rest, _acc), do: false
   defp safe_to_migrate?(~S[\{] <> rest, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?(~S[\}] <> rest, acc), do: safe_to_migrate?(rest, acc)
   defp safe_to_migrate?("{" <> rest, acc), do: safe_to_migrate?(rest, acc + 1)
