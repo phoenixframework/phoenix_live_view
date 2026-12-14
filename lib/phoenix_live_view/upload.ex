@@ -341,6 +341,8 @@ defmodule Phoenix.LiveView.Upload do
     %UploadConfig{} = conf = Map.fetch!(socket.assigns.uploads, name)
 
     # don't send more than max_entries preflight responses
+    refs = MapSet.new(refs)
+
     refs =
       for {entry, i} <- Enum.with_index(conf.entries),
           entry.ref in refs,

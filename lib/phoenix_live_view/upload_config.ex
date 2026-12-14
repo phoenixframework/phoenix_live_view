@@ -490,17 +490,36 @@ defmodule Phoenix.LiveView.UploadConfig do
   def put_entries(%UploadConfig{} = conf, entries) do
     pruned_conf = maybe_replace_sole_entry(conf, entries)
 
-    new_conf =
-      Enum.reduce(entries, pruned_conf, fn client_entry, acc ->
-        if get_entry_by_ref(acc, Map.fetch!(client_entry, "ref")) do
-          acc
-        else
-          case cast_and_validate_entry(acc, client_entry) do
-            {:ok, new_conf} -> new_conf
-            {:error, new_conf} -> new_conf
+    # Entries over max_entries are kept so they can be rendered with the
+    # too_many_files error, but only up to a bound, as each one stays in the
+    # LiveView state. Entries and errors are accumulated in reverse and appended
+    # once, so registering n entries stays linear in n.
+    available = max_retained_entries(pruned_conf) - length(pruned_conf.entries)
+
+    {new_conf, new_entries, new_errors, _available} =
+      Enum.reduce_while(entries, {pruned_conf, [], [], available}, fn
+        _client_entry, {_acc, _entries, _errors, available} = result when available <= 0 ->
+          {:halt, result}
+
+        client_entry, {acc, entries, errors, available} = result ->
+          if Map.has_key?(acc.entry_refs_to_pids, Map.fetch!(client_entry, "ref")) do
+            {:cont, result}
+          else
+            case cast_and_validate_entry(acc, client_entry) do
+              {:ok, acc, entry} ->
+                {:cont, {acc, [entry | entries], errors, available - 1}}
+
+              {:error, acc, entry, reason} ->
+                {:cont, {acc, [entry | entries], [{entry.ref, reason} | errors], available - 1}}
+            end
           end
-        end
       end)
+
+    new_conf = %{
+      new_conf
+      | entries: new_conf.entries ++ Enum.reverse(new_entries),
+        errors: new_conf.errors ++ Enum.reverse(new_errors)
+    }
 
     too_many? = too_many_files?(new_conf)
 
@@ -536,6 +555,8 @@ defmodule Phoenix.LiveView.UploadConfig do
     conf
   end
 
+  defp max_retained_entries(%UploadConfig{max_entries: max}), do: max(max * 2, 100)
+
   defp too_many_files?(%UploadConfig{entries: entries, max_entries: max}) do
     length(entries) > max
   end
@@ -560,39 +581,21 @@ defmodule Phoenix.LiveView.UploadConfig do
     |> validate_accepted(conf)
     |> case do
       {:ok, entry} ->
-        {:ok, put_valid_entry(conf, entry)}
+        entry = %{entry | valid?: true, uuid: generate_uuid()}
+        {:ok, register_entry_ref(conf, entry.ref, @unregistered), entry}
 
       {:error, reason} ->
-        {:error, put_invalid_entry(conf, entry, reason)}
+        entry = %{entry | valid?: false}
+        {:error, register_entry_ref(conf, entry.ref, @invalid), entry, reason}
     end
   end
 
-  defp put_valid_entry(%UploadConfig{} = conf, %UploadEntry{} = entry) do
-    entry = %{entry | valid?: true, uuid: generate_uuid()}
-    new_pids = Map.put(conf.entry_refs_to_pids, entry.ref, @unregistered)
-    new_metas = Map.put(conf.entry_refs_to_metas, entry.ref, %{})
-
+  defp register_entry_ref(%UploadConfig{} = conf, ref, status) do
     %{
       conf
-      | entries: conf.entries ++ [entry],
-        entry_refs_to_pids: new_pids,
-        entry_refs_to_metas: new_metas
+      | entry_refs_to_pids: Map.put(conf.entry_refs_to_pids, ref, status),
+        entry_refs_to_metas: Map.put(conf.entry_refs_to_metas, ref, %{})
     }
-  end
-
-  defp put_invalid_entry(%UploadConfig{} = conf, %UploadEntry{} = entry, reason) do
-    entry = %{entry | valid?: false}
-    new_pids = Map.put(conf.entry_refs_to_pids, entry.ref, @invalid)
-    new_metas = Map.put(conf.entry_refs_to_metas, entry.ref, %{})
-
-    new_conf = %{
-      conf
-      | entries: conf.entries ++ [entry],
-        entry_refs_to_pids: new_pids,
-        entry_refs_to_metas: new_metas
-    }
-
-    put_error(new_conf, entry.ref, reason)
   end
 
   defp validate_max_file_size(
