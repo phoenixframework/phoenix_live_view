@@ -361,6 +361,37 @@ defmodule Phoenix.LiveView.UploadConfigTest do
       assert config.errors == []
     end
 
+    test "retains at most max(max_entries * 2, 100) entries" do
+      socket = LiveView.allow_upload(build_socket(), :avatar, accept: :any, max_entries: 3)
+      client_entries = for _ <- 1..150, do: build_client_entry(:avatar)
+
+      assert {:error, avatar} =
+               UploadConfig.put_entries(socket.assigns.uploads.avatar, client_entries)
+
+      assert Enum.map(avatar.entries, & &1.ref) ==
+               client_entries |> Enum.take(100) |> Enum.map(& &1["ref"])
+
+      assert map_size(avatar.entry_refs_to_pids) == 100
+      assert avatar.errors == [{avatar.ref, :too_many_files}]
+
+      assert {:error, avatar} =
+               UploadConfig.put_entries(avatar, [build_client_entry(:avatar)])
+
+      assert length(avatar.entries) == 100
+
+      socket = LiveView.allow_upload(build_socket(), :avatar, accept: ~w(.jpg), max_entries: 60)
+
+      invalid_entries =
+        for _ <- 1..150,
+            do: build_client_entry(:avatar, %{"name" => "foo.txt", "type" => "text/plain"})
+
+      assert {:error, avatar} =
+               UploadConfig.put_entries(socket.assigns.uploads.avatar, invalid_entries)
+
+      assert length(avatar.entries) == 120
+      assert length(avatar.errors) == 121
+    end
+
     test "returns error when greater than max_entries are provided" do
       socket = LiveView.allow_upload(build_socket(), :avatar, accept: :any)
 
