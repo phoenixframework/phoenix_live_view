@@ -134,8 +134,6 @@ export default class View {
   private pendingForms: Set<string>;
   private formsForRecovery: Record<string, HTMLFormElement>;
   private activeUploaders: Set<LiveUploader>;
-  // The latest cids_will_destroy message for each component that waits for a reply.
-  private destroyReports: Map<number, symbol>;
 
   constructor(
     el: Element,
@@ -191,7 +189,6 @@ export default class View {
     this.pendingDiffs = [];
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
-    this.destroyReports = new Map();
     this.redirect = false;
     this.href = null;
     this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -2919,18 +2916,11 @@ export default class View {
     };
 
     if (willDestroyCIDs.length > 0) {
-      willDestroyCIDs.forEach((cid) => this.rendered!.markReported(cid));
-
+      // Identify this cids_will_destroy message.
       const report = Symbol();
-      willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
-      // Return the cids that no later cids_will_destroy message reported again,
-      // and forget their report.
-      const takeLatest = () =>
-        willDestroyCIDs.filter((cid) => {
-          if (this.destroyReports.get(cid) !== report) return false;
-          this.destroyReports.delete(cid);
-          return true;
-        });
+      willDestroyCIDs.forEach((cid) =>
+        this.rendered!.markReported(cid, report),
+      );
 
       this.pushWithReply(null, "cids_will_destroy", {
         cids: willDestroyCIDs,
@@ -2942,12 +2932,15 @@ export default class View {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
             //
-            // If we reported a cid again in the meantime, the server may have
-            // rendered the component in between, and the reply with that render
-            // may not have arrived yet. The DOM cannot tell us if the component
-            // is gone, so we skip the cid and let the later message decide (#4543).
+            // Skip a cid that rendered or that we reported again in the meantime.
+            // If we reported it again, the server may have rendered the component
+            // in between, and the reply with that render may not have arrived
+            // yet. The DOM cannot tell us if the component is gone, so we let
+            // the later message decide (#4543).
             let completelyDestroyCIDs = this.missingComponents(
-              takeLatest(),
+              willDestroyCIDs.filter((cid) =>
+                this.rendered!.isLatestReport(cid, report),
+              ),
               this.hasDeferred,
             );
 
@@ -2964,7 +2957,6 @@ export default class View {
             }
           });
         } else {
-          takeLatest();
           onError(result, willDestroyCIDs);
         }
       });

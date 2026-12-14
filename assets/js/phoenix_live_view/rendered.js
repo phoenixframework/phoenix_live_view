@@ -345,11 +345,18 @@ export default class Rendered {
     return !!this.rendered[COMPONENTS][cid]?.reported;
   }
 
-  markReported(cid) {
+  // `report` identifies the cids_will_destroy message.
+  markReported(cid, report) {
     // The component may already have been destroyed.
     if (this.rendered[COMPONENTS][cid]) {
-      this.rendered[COMPONENTS][cid].reported = true;
+      this.rendered[COMPONENTS][cid].reported = report;
     }
+  }
+
+  // Whether `report` is the last cids_will_destroy message for the component, and
+  // the component has not rendered since.
+  isLatestReport(cid, report) {
+    return this.rendered[COMPONENTS][cid]?.reported === report;
   }
 
   /** Remove the applied operation and return whether another patch is needed. */

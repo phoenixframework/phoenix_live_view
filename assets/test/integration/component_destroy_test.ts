@@ -100,6 +100,33 @@ describe("destroying components", () => {
     expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
   });
 
+  // While a lock defers updates, the view renders a component diff for a
+  // component without an element. The render clears the report, and the view
+  // reports the component again.
+  test("destroys a component that rendered without an element after the report", async () => {
+    update({
+      0: 1,
+      1: "0",
+      2: "0",
+      c: { 1: COMPONENT },
+      s: ["", "<p>", '</p><button id="lock">', "</button>"],
+    });
+    const lock = document.getElementById("lock")!;
+    view.putRef([{ el: lock, lock: true, loading: true }], "event", "click");
+    update({ 2: "1" });
+    hide();
+    expect(sent()).toEqual([["cids_will_destroy", [1]]]);
+    update({ c: { 1: { 0: "new" } } });
+    expect(sent()).toEqual([
+      ["cids_will_destroy", [1]],
+      ["cids_will_destroy", [1]],
+    ]);
+    await reply(pushes[0]);
+    expect(sent()).toHaveLength(2);
+    await reply(pushes[1]);
+    expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
+  });
+
   // The server shows the component again before it handles cids_will_destroy.
   // The diff arrives while an element around the component is locked, so the
   // component is not in the DOM when the reply arrives. The client must not send
