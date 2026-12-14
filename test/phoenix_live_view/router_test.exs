@@ -101,11 +101,7 @@ defmodule Phoenix.LiveView.RouterTest do
 
       assert {:ok, socket} = ChannelTest.connect(Socket, %{}, connect_info: %{session: %{}})
 
-      sup =
-        case socket do
-          %Phoenix.Socket{private: %{phoenix_test_supervisor: sup}} -> sup
-          %Phoenix.Socket{transport: {ChannelTest, sup}} -> sup
-        end
+      %Phoenix.Socket{private: %{phoenix_test_supervisor: sup}} = socket
 
       message = %Phoenix.Socket.Message{
         event: "phx_join",
