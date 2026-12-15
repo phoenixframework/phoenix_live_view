@@ -1,0 +1,63 @@
+# https://docs.npmjs.com/trusted-publishers
+name: NPM Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # required for OIDC trusted publishing
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify versions match the tag
+        run: bash .github/verify-release-versions.sh "$GITHUB_REF_NAME"
+
+      # no cache: input is set, so nothing is restored into the publishing job
+      - name: Set up Node.js # zizmor: ignore[cache-poisoning]
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24.x"
+          registry-url: "https://registry.npmjs.org"
+
+      # trusted publishing needs npm 11.5.1 or later; Node 24 still ships 11.3.x
+      - name: Update npm
+        run: npm install -g npm@12 # zizmor: ignore[adhoc-packages]
+
+      - name: Determine npm tag
+        id: npm-tag
+        run: |
+          VERSION=${GITHUB_REF_NAME#v}
+          MINOR=$(cut -d. -f1,2 <<< "$VERSION")
+          LATEST_MINOR=$(npm view phoenix_live_view dist-tags.latest | cut -d. -f1,2)
+          if [[ -z "$LATEST_MINOR" ]]; then
+            echo "::error::Could not read the latest version from npm."
+            exit 1
+          fi
+
+          if [[ $VERSION == *-rc* ]]; then
+            TAG=rc
+          elif [[ $MINOR != "$LATEST_MINOR" && $(printf '%s\n' "$MINOR" "$LATEST_MINOR" | sort -V | head -n1) == "$MINOR" ]]; then
+            # npm rejects tags that are valid semver ranges, such as v1.1
+            TAG=latest-$MINOR
+          else
+            TAG=latest
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Publish to npm
+        env:
+          NPM_TAG: ${{ steps.npm-tag.outputs.tag }}
+        run: npm publish --tag "$NPM_TAG"
