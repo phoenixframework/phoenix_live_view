@@ -926,6 +926,22 @@ defmodule Phoenix.LiveView do
 
   Raises when a previously allowed upload under the same name is still active.
 
+  > #### Security Note {: .warning}
+  >
+  > `:accept` and `:validator` run against client-supplied file metadata
+  > (`client_name`, `client_type`, `client_size`, etc.), which can be forged by
+  > a malicious client. They should not be treated as a security boundary on
+  > their own: `:accept` does not inspect uploaded file contents, and allows an
+  > entry when either its reported MIME type or filename extension matches.
+  >
+  > While `:max_file_size` is enforced on the server as chunks are received for
+  > direct-to-server uploads, you should validate uploaded file contents before
+  > storing or serving them (for example inside `consume_uploaded_entries/3`)
+  > and avoid trusting `entry.client_name` or `entry.client_type` directly as
+  > storage paths or response `Content-Type` headers. See the
+  > ["Security considerations" guide](security-model.md#never-trust-user-input-params-and-payloads)
+  > for more information.
+
   ## Examples
 
       allow_upload(socket, :avatar, accept: ~w(.jpg .jpeg), max_entries: 2)

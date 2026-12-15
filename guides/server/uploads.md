@@ -8,8 +8,8 @@ both direct to server uploads as well as direct-to-cloud
 
   * Accept specification - Define accepted file types, max
     number of entries, max file size, etc. When the client
-    selects file(s), the file metadata is automatically
-    validated against the specification. See
+    selects file(s), the client-reported file metadata is
+    automatically validated against the specification. See
     `Phoenix.LiveView.allow_upload/3`.
 
   * Reactive entries - Uploads are populated in an
@@ -226,8 +226,16 @@ def handle_event("save", _params, socket) do
 end
 ```
 
-> **Note**: While client metadata cannot be trusted, max file size validations
-> are enforced as each chunk is received when performing direct to server uploads.
+> #### Security Note {: .warning}
+>
+> Client-reported file metadata (`client_name`, `client_type`, etc.) cannot be
+> trusted, and `:accept` validates only that metadata without inspecting file
+> contents. While `:max_file_size` is enforced as each chunk is received when
+> performing direct-to-server uploads, you should validate uploaded file contents
+> before storing or serving them and avoid using `entry.client_name` or
+> `entry.client_type` directly as storage paths or response `Content-Type`
+> headers. See the ["Security considerations" guide](security-model.md#never-trust-user-input-params-and-payloads)
+> for more information.
 
 This example writes the file directly to disk, under the `priv` folder.
 In order to access your upload, for example in an `<img />` tag, you need
