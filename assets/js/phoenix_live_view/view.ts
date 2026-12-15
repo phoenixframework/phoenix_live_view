@@ -2793,6 +2793,21 @@ export default class View {
       }, Object.create(null));
   }
 
+  // Whether the component is on the page or in the clone that collects the
+  // updates for a locked element. Clones can be nested.
+  private findComponentOrClone(
+    cid: number,
+    root: Document | Element = document,
+  ): boolean {
+    if (DOM.findComponent(this.id, cid, root)) return true;
+    return DOM.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
+      const clone = DOM.private(lock, PHX_REF_LOCK);
+      // This view doesn't patch the clones of a parent LiveView (#4444).
+      const owned = root !== document || this.ownsElement(lock);
+      return clone && owned && this.findComponentOrClone(cid, clone);
+    });
+  }
+
   maybePushComponentsDestroyed(destroyedCIDs) {
     let willDestroyCIDs = destroyedCIDs.filter((cid) => {
       return DOM.findComponent(this.id, cid) === null;
@@ -2839,8 +2854,11 @@ export default class View {
             // rendered the component in between, and the reply with that render
             // may not have arrived yet. The DOM cannot tell us if the component
             // is gone, so we skip the cid and let the later message decide (#4543).
+            //
+            // A component can also be in the clone of a locked element, which
+            // replaces the element when the lock is released (#4546).
             let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return DOM.findComponent(this.id, cid) === null;
+              return !this.findComponentOrClone(cid);
             });
 
             if (completelyDestroyCIDs.length > 0) {
