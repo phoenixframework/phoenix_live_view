@@ -596,7 +596,9 @@ export default class Rendered {
   // The `pruneMagicId` is passed to control pruning the magicId of the
   // target. We must always prune the magicId when we are sharing statics
   // from another component. If not pruning, we revoke it like mutableMerge,
-  // to force the new version to be rendered instead of skipped.
+  // to force the new version to be rendered instead of skipped. Subtrees that
+  // the diff does not touch are then reused, so their roots can still be
+  // skipped.
   //
   cloneMerge(target, source, pruneMagicId) {
     let merged;
@@ -615,7 +617,7 @@ export default class Rendered {
         const targetVal = target[key];
         if (isObject(val) && val[STATIC] === undefined && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, val, pruneMagicId);
-        } else if (val === undefined && isObject(targetVal)) {
+        } else if (pruneMagicId && val === undefined && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, {}, pruneMagicId);
         }
       }

@@ -503,6 +503,26 @@ describe("Rendered", () => {
         '<p data-phx-id="m1-123">c</p><p data-phx-id="m2-123">b</p>',
       );
     });
+
+    test("skips function components that a component diff did not change", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        s: ["", ""],
+        c: {
+          1: { 0: row("a"), 1: row("b"), s: ["<div>", "", "</div>"], r: 1 },
+        },
+      });
+      rendered.toString();
+      rendered.acknowledge(new Set());
+
+      rendered.mergeDiff({ c: { 1: { 0: { 0: "c" } } } });
+      expect(rendered.componentToString(1).buffer).toBe(
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123">' +
+          '<p data-phx-id="m1-123">c</p>' +
+          '<p data-phx-id="m2-123" data-phx-skip></p>' +
+          "</div>",
+      );
+    });
   });
 
   describe("streams", () => {
