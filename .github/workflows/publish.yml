@@ -1,0 +1,41 @@
+# https://hex.pm/blog/announcing-workload-identity-and-staged-publishing
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    # mix hex.publish --wait has no deadline and waits for a person to approve
+    # the staged release, so this uses the GitHub-hosted job limit
+    timeout-minutes: 360
+    permissions:
+      contents: read
+      id-token: write # required for Hex workload identity
+    # The GitHub environment the workload identity names
+    environment: release
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Verify versions match the tag
+        run: bash .github/verify-release-versions.sh "$GITHUB_REF_NAME"
+
+      - name: Set up Elixir
+        uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+        with:
+          elixir-version: "1.20.5"
+          otp-version: "29.1.2"
+
+      - name: Publish phoenix_live_view
+        run: |
+          mix deps.get
+          MIX_ENV=docs mix hex.publish --yes --wait
