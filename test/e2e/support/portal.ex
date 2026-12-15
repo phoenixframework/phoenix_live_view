@@ -146,7 +146,9 @@ defmodule Phoenix.LiveViewTest.E2E.PortalLive do
 
     <.button phx-click={show_modal("my-modal")}>Open modal</.button>
     <.button phx-click="toggle_modal">Toggle modal render</.button>
-    <.button phx-click={show_modal("my-modal-2") |> JS.show(to: "#inner-red-box")}>Open second modal</.button>
+    <.button phx-click={show_modal("my-modal-2") |> JS.show(to: "#inner-red-box")}>
+      Open second modal
+    </.button>
     <.button phx-click={JS.push("tick")}>Tick</.button>
 
     <.button phx-click={JS.navigate("/form")}>Live navigate</.button>
