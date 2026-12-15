@@ -6795,6 +6795,17 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return acc;
       }, /* @__PURE__ */ Object.create(null));
     }
+    // Whether the component is on the page or in the clone that collects the
+    // updates for a locked element. Clones can be nested.
+    findComponentOrClone(cid, root = document) {
+      if (dom_default.findComponent(this.id, cid, root))
+        return true;
+      return dom_default.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
+        const clone2 = dom_default.private(lock, PHX_REF_LOCK);
+        const owned = root !== document || this.ownsElement(lock);
+        return clone2 && owned && this.findComponentOrClone(cid, clone2);
+      });
+    }
     maybePushComponentsDestroyed(destroyedCIDs) {
       let willDestroyCIDs = destroyedCIDs.filter((cid) => {
         return dom_default.findComponent(this.id, cid) === null;
@@ -6825,7 +6836,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           if (result.type === "ok") {
             this.liveSocket.requestDOMUpdate(() => {
               let completelyDestroyCIDs = takeLatest().filter((cid) => {
-                return dom_default.findComponent(this.id, cid) === null;
+                return !this.findComponentOrClone(cid);
               });
               if (completelyDestroyCIDs.length > 0) {
                 this.pushWithReply(null, "cids_destroyed", {
