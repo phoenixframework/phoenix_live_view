@@ -115,6 +115,13 @@ by setting `phx-ignore-missing-id` or disable it globally with the `:missing_for
 
 See the module documentation or `Phoenix.LiveViewTest` for more information.
 
+## v1.2.18 (2026-12-15)
+
+### Bug fixes
+
+* Fix a component being destroyed although the server re-rendered it while it was being removed ([#4546](https://github.com/phoenixframework/phoenix_live_view/pull/4546))
+  This is the same bug fixed in the previous release, reached through a different path.
+
 ## v1.2.17 (2026-12-14)
 
 ### Security fixes

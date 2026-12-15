@@ -1,7 +1,7 @@
 defmodule Phoenix.LiveView.MixProject do
   use Mix.Project
 
-  @version "1.2.17"
+  @version "1.2.18"
 
   def project do
     [
