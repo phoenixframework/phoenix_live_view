@@ -47,11 +47,7 @@ defmodule Phoenix.LiveViewTest.E2E.Issue3941Live do
     ~H"""
     <.multi_select id="multi-select" items={@filter_options} selected={@selected_items} />
     <div :for={item <- @selected_items}>
-      <.live_component
-        module={Item}
-        id={"item-#{item}"}
-        item={item}
-      />
+      <.live_component module={Item} id={"item-#{item}"} item={item} />
     </div>
     """
   end
@@ -112,11 +108,7 @@ defmodule Phoenix.LiveViewTest.E2E.Issue3941Live.Item do
   def render(assigns) do
     ~H"""
     <div id={"item-#{@item}"} phx-hook="PagePositionNotifier">
-      <.live_component
-        id={"item-header-#{@item}"}
-        module={ItemHeader}
-        item={@item}
-      />
+      <.live_component id={"item-header-#{@item}"} module={ItemHeader} item={@item} />
       <.unrendered_component :if={false} id="unrendered" any_assign={@any_assign} />
     </div>
     """
