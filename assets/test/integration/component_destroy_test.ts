@@ -99,4 +99,85 @@ describe("destroying components", () => {
     await reply(pushes[1]);
     expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
   });
+
+  // The server shows the component again before it handles cids_will_destroy.
+  // The diff arrives while an element around the component is locked, so the
+  // component is not in the DOM when the reply arrives. The client must not send
+  // cids_destroyed, because the server would delete a component that is on the
+  // page after the ack.
+  // https://github.com/phoenixframework/phoenix_live_view/issues/4546
+  describe("keeps a component that is added back to a locked element", () => {
+    const WRAPPER = ['<div id="wrapper">', "</div><p>", "</p>"];
+    const conditional = (cid: number) => ({ 0: cid, s: ["<div>", "</div>"] });
+    const lock = () => {
+      const { ref } = view;
+      const el = document.getElementById("wrapper")!;
+      view.putRef([{ el, lock: true, loading: true }], "slow", "hook");
+      return ref;
+    };
+    const expectKept = async (ref: number) => {
+      expect(sent()).toEqual([["cids_will_destroy", [pushes[0].cids[0]]]]);
+      await reply(pushes[0]);
+      expect(sent()).toHaveLength(1);
+      expect(document.getElementById("item")).toBeNull();
+      view.undoRefs(ref, "slow");
+      expect(document.getElementById("item")).not.toBeNull();
+      // the view can still render
+      update({ 1: "1" });
+      expect(document.querySelector("p")!.textContent).toBe("1");
+      expect(sent()).toHaveLength(1);
+    };
+
+    test.each([
+      ["without a component diff", {}],
+      ["with an empty component diff", { c: { 1: {} } }],
+    ])("by the LiveView, %s", async (_label, componentDiff) => {
+      update({ 0: conditional(1), 1: "0", c: { 1: COMPONENT }, s: WRAPPER });
+      hide();
+      const ref = lock();
+      update({ 0: conditional(1), ...componentDiff });
+      await expectKept(ref);
+    });
+
+    test.each([
+      ["without a component diff", {}],
+      ["with an empty component diff", { 2: {} }],
+    ])("by its parent component, %s", async (_label, componentDiff) => {
+      const parent = (child: object | string) => ({ 0: child });
+      update({
+        0: 1,
+        1: "0",
+        c: {
+          1: {
+            ...parent(conditional(2)),
+            s: ["<section>", "</section>"],
+            r: 1,
+          },
+          2: COMPONENT,
+        },
+        s: WRAPPER,
+      });
+      update({ c: { 1: parent("") } });
+      const ref = lock();
+      update({ c: { 1: parent(conditional(2)), ...componentDiff } });
+      await expectKept(ref);
+    });
+
+    // The clone of the outer element holds the inner element, which gets a
+    // clone of its own.
+    test("inside nested locks", async () => {
+      update({
+        0: conditional(1),
+        1: "0",
+        c: { 1: COMPONENT },
+        s: ['<div id="wrapper"><div id="inner">', "</div></div><p>", "</p>"],
+      });
+      hide();
+      const inner = document.getElementById("inner")!;
+      view.putRef([{ el: inner, lock: true, loading: true }], "slow", "hook");
+      const ref = lock();
+      update({ 0: conditional(1) });
+      await expectKept(ref);
+    });
+  });
 });
