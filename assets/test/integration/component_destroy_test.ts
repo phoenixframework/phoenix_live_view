@@ -127,6 +127,43 @@ describe("destroying components", () => {
     expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
   });
 
+  // The server handles the messages below in this order:
+  //
+  //     send_update to the parent   renders the child in full, as it was marked
+  //     cids_will_destroy [2]       marks the child again
+  //
+  // The parent is not on the page, so the client never renders the child. The
+  // full render must not discard the pending report, otherwise the client never
+  // sends cids_destroyed and the server keeps the child.
+  test("destroys a component that the server rendered in full before the reply", async () => {
+    update({
+      0: 1,
+      1: "0",
+      c: {
+        1: { 0: 2, s: ['<div id="parent">', "</div>"], r: 1 },
+        2: COMPONENT,
+      },
+      s: ["", '<button id="lock">', "</button>"],
+    });
+    const lock = document.getElementById("lock")!;
+    const { ref } = view;
+    view.putRef([{ el: lock, lock: true, loading: true }], "event", "click");
+    update({ 1: "1" });
+    hide();
+    // The render for the deferred update clears the report of the child.
+    update({ c: { 2: { 0: "new" } } });
+    expect(sent()).toEqual([
+      ["cids_will_destroy", [2, 1]],
+      ["cids_will_destroy", [2]],
+    ]);
+    await reply(pushes[0]);
+    expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
+    view.undoRefs(ref, "event");
+    update({ c: { 1: { 0: 2 }, 2: COMPONENT } });
+    await reply(pushes[1]);
+    expect(sent()[3]).toEqual(["cids_destroyed", [2]]);
+  });
+
   // The server shows the component again before it handles cids_will_destroy.
   // The diff arrives while an element around the component is locked, so the
   // component is not in the DOM when the reply arrives. The client must not send
@@ -190,8 +227,7 @@ describe("destroying components", () => {
       await expectKept(ref);
     });
 
-    // The clone of the outer element holds the inner element, which gets a
-    // clone of its own.
+    // An element inside of the locked element is locked as well.
     test("inside nested locks", async () => {
       update({
         0: conditional(1),

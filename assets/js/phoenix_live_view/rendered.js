@@ -472,6 +472,17 @@ export default class Rendered {
       }
 
       for (const cid in newc) {
+        // Keep the cids_will_destroy mark, also if the server sends a full
+        // render. If the render arrives before the reply, the server marked the
+        // component after it rendered it, and waits for cids_destroyed. Only a
+        // render on the client clears the mark. A component with shared statics
+        // must not take over the mark of the component it was cloned from.
+        const reported = oldc[cid]?.reported;
+        if (reported) {
+          newc[cid].reported = reported;
+        } else {
+          delete newc[cid].reported;
+        }
         oldc[cid] = newc[cid];
         this.revoke(this.componentMagicID(cid));
       }
