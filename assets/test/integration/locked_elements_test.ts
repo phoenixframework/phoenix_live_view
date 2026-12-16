@@ -167,6 +167,19 @@ describe("locked elements", () => {
     expect(find("#b")).toBeNull();
   });
 
+  test("destroy parked hooks when rejoining", () => {
+    const hook = '<b id="b" phx-hook="Hook"></b>';
+    start(`<div id="a"></div>${hook}`);
+    lock("#a");
+    patch(`<div id="a">${hook}</div>`);
+    expect(calls).toEqual(["mounted b"]);
+    view.onJoin({
+      rendered: { s: ['<div id="a"></div>'] },
+      liveview_version: socket.version(),
+    });
+    expect(calls).toEqual(["mounted b", "destroyed b"]);
+  });
+
   test("keep content with phx-update=ignore", () => {
     const html = (text: string) =>
       `<div id="lock"><p>${text}</p><div id="ignored" phx-update="ignore" data-text="${text}">server</div></div>`;
@@ -530,11 +543,11 @@ describe("locked elements", () => {
       Array.from(find("#items").children)
         .map((li) => `${li.id}:${li.textContent}`)
         .join(" ");
-    // The locked element contains the list.
-    const startList = (inserts: Insert[]) => {
+    // The element with the ID "lock" contains the list.
+    const startList = (inserts: Insert[], statics = LI) => {
       start("");
       update({
-        0: { ...stream(inserts), s: LI },
+        0: { ...stream(inserts), s: statics },
         s: [
           '<div id="lock"><ul id="items" phx-update="stream">',
           "</ul></div>",
@@ -578,6 +591,20 @@ describe("locked elements", () => {
       expect(items()).toBe("c:1");
     });
 
+    test("update_only on reset sees earlier inserts under the lock", () => {
+      startList([["a", "0"]]);
+      const ref = lock("#items");
+      update({ 0: stream([["b", "1"]]) });
+      update({
+        0: {
+          k: { 0: { 0: "b", 1: "2" }, kc: 1 },
+          stream: ["items", [["b", -1, null, true]], [], true],
+        },
+      });
+      ack(ref);
+      expect(items()).toBe("b:2");
+    });
+
     test("apply all operations in order after the ack", () => {
       startList([
         ["a", "0"],
@@ -605,6 +632,19 @@ describe("locked elements", () => {
       expect(items()).toBe("c:1 d:1");
     });
 
+    // The limit of the first operation removes b. The second one adds it again.
+    test("add an item again that a limit removed before", () => {
+      startList([
+        ["a", "0"],
+        ["b", "0"],
+      ]);
+      const ref = lock("#lock");
+      update({ 0: stream([["c", "1", 0, 2]]) });
+      update({ 0: stream([["b", "2"]]) });
+      ack(ref);
+      expect(items()).toBe("c:1 a:0 b:2");
+    });
+
     describe("an item that is updated and then removed by a limit", () => {
       const startHooks = () => {
         start("");
@@ -623,7 +663,8 @@ describe("locked elements", () => {
         });
         calls = [];
       };
-      const destroyed = ["beforeUpdate b", "mounted c", "destroyed b"];
+      // The patch removes b without updating it first.
+      const destroyed = ["destroyed b", "mounted c"];
 
       test("is destroyed", () => {
         startHooks();
@@ -634,7 +675,7 @@ describe("locked elements", () => {
           ]),
         });
         expect(items()).toBe("c:1 a:0");
-        expect(calls).toEqual(destroyed);
+        expect(calls.sort()).toEqual(destroyed);
       });
 
       test("gets no callbacks if it is new", () => {
@@ -663,7 +704,7 @@ describe("locked elements", () => {
         expect(calls).toEqual([]);
         ack(ref);
         expect(items()).toBe("c:1 a:0");
-        expect(calls).toEqual(destroyed);
+        expect(calls.sort()).toEqual(destroyed);
       });
 
       // Collect the IDs of items that ran phx-remove.
@@ -713,6 +754,130 @@ describe("locked elements", () => {
         expect(items()).toBe("e:1 d:1");
         expect(removed).toContain("a");
         expect(removed).not.toContain("c");
+      });
+    });
+
+    describe("a locked item", () => {
+      const startItems = () =>
+        startList([
+          ["a", "0"],
+          ["b", "0"],
+          ["c", "0"],
+        ]);
+
+      test("stays on the page if a reset keeps it", () => {
+        startItems();
+        const el = find("#a");
+        const ref = lock("#a");
+        const keep: Insert[] = [
+          ["b", "1"],
+          ["a", "1"],
+        ];
+        update({ 0: stream(keep, [], true) });
+        expect(items()).toBe("b:1 a:0");
+        ack(ref);
+        expect(items()).toBe("b:1 a:1");
+        expect(find("#a")).toBe(el);
+      });
+
+      test("is removed if a reset drops it", () => {
+        startItems();
+        lock("#a");
+        update({ 0: stream([["b", "1"]], [], true) });
+        expect(items()).toBe("b:1");
+      });
+
+      // The limit removes c after the same operation updated it.
+      test("doesn't bring back an item that a limit removed", () => {
+        startItems();
+        const ref = lock("#a");
+        update({
+          0: stream([
+            ["a", "1"],
+            ["c", "1"],
+            ["d", "1", 0, 3],
+          ]),
+        });
+        expect(items()).toBe("d:1 a:0 b:0");
+        update({ 0: stream([]) });
+        ack(ref);
+        expect(items()).toBe("d:1 a:1 b:0");
+      });
+    });
+
+    // Once an item is on the page, the rendered tree drops it. If a lock inside
+    // of the item blocks a part of an insert, only the queued operation can
+    // render that part again.
+    describe("an item with a locked element", () => {
+      const BUTTON = ['<li id="', '"><button>', "</button></li>"];
+      // The button is the root of a function component. Each insert gives the
+      // root a new magic ID, so it needs an ID to keep its lock.
+      const button = (text: string): any => ({
+        0: text,
+        s: ['<button id="button">', "</button>"],
+        r: 1,
+      });
+
+      test("is updated after the ack", () => {
+        startList([["a", "0"]], BUTTON);
+        const ref = lock("#a > button");
+        update({ 0: stream([["a", "1"]]) });
+        expect(items()).toBe("a:0");
+        ack(ref);
+        expect(items()).toBe("a:1");
+      });
+
+      test("is updated after the ack if the reply changes another item", () => {
+        startList([["a", "0"]], BUTTON);
+        const ref = lock("#a > button");
+        update({ 0: stream([["a", "1"]]) });
+        view.undoRefs(ref, "event", null, () =>
+          update({ 0: stream([["b", "1"]]) }),
+        );
+        expect(items()).toBe("a:1 b:1");
+      });
+
+      test("is updated after the ack if the element is a function component", () => {
+        startList([["a", button("0")]]);
+        const ref = lock("#a > button");
+        update({ 0: stream([["a", button("1")]]) });
+        expect(items()).toBe("a:0");
+        ack(ref);
+        expect(items()).toBe("a:1");
+      });
+
+      test("shows the latest of several updates after the ack", () => {
+        startList(
+          [
+            ["a", "0"],
+            ["b", "0"],
+          ],
+          BUTTON,
+        );
+        const ref = lock("#a > button");
+        update({ 0: stream([["a", "1"]]) });
+        update({ 0: stream([["c", "1"]]) });
+        update({ 0: stream([["a", "2"]]) });
+        update({ 0: stream([], ["b"]) });
+        ack(ref);
+        expect(items()).toBe("a:2 c:1");
+      });
+
+      test("is updated after the ack if a reset keeps the item", () => {
+        startList(
+          [
+            ["a", "0"],
+            ["b", "0"],
+          ],
+          BUTTON,
+        );
+        const button = find("#a > button");
+        const ref = lock("#a > button");
+        update({ 0: stream([["a", "1"]], [], true) });
+        expect(items()).toBe("a:0");
+        ack(ref);
+        expect(items()).toBe("a:1");
+        expect(find("#a > button")).toBe(button);
       });
     });
 
@@ -767,6 +932,31 @@ describe("locked elements", () => {
       expect(items()).toBe("b:1");
     });
 
+    test("keep items that a reset inserts again if the list moves out of the lock", () => {
+      start("");
+      const list = (inserts: Insert[], reset = false) => ({
+        0: { ...stream(inserts, [], reset), s: LI },
+        s: ['<ul id="items" phx-update="stream">', "</ul>"],
+      });
+      update({
+        0: list([
+          ["a", "0"],
+          ["b", "0"],
+        ]),
+        1: "",
+        s: ['<div id="lock">', '</div><div id="out">', "</div>"],
+      });
+      const b = find("#b");
+      lock("#lock");
+      const keep: Insert[] = [
+        ["b", "1"],
+        ["a", "1"],
+      ];
+      update({ 0: "", 1: list(keep, true) });
+      expect(items()).toBe("b:1 a:1");
+      expect(find("#out > #items > #b")).toBe(b);
+    });
+
     test("keep updates of a locked list that moves into another lock", () => {
       start("");
       const list = (inserts: Insert[]) => ({
@@ -809,6 +999,61 @@ describe("locked elements", () => {
       });
       update(diff);
     };
+
+    test.each(["append", "prepend"])(
+      "update a locked component root with phx-update=%s",
+      (mode) => {
+        startComponents({
+          s: ["", ""],
+          0: 1,
+          c: {
+            1: {
+              s: [`<div id="hold" phx-update="${mode}">`, "</div>"],
+              0: '<p id="a">a</p>',
+              r: 1,
+            },
+          },
+        });
+        const ref = lock("#hold");
+        update({ c: { 1: { 0: '<p id="b">b</p>' } } });
+        const expected = mode === "append" ? "ab" : "ba";
+        expect(find("#hold").textContent).toBe(expected);
+        ack(ref);
+        expect(find("#hold").textContent).toBe(expected);
+      },
+    );
+
+    test("retry a deferred component patch without patching unrelated siblings", () => {
+      startComponents({
+        s: ["", "", ""],
+        0: 1,
+        1: '<p id="sibling">unchanged</p>',
+        c: { 1: component("c", "old") },
+      });
+      const ref = lock("#c");
+      update({ c: { 1: { 0: "new" } } });
+      const render = jest.spyOn(view, "renderContainer");
+      ack(ref);
+      expect(find("#c").textContent).toBe("new");
+      expect(render).not.toHaveBeenCalled();
+    });
+
+    test("render an unchanged component that a previous limit excluded", () => {
+      const item = (cid: number, limit: number | null) => ({
+        k: { 0: { 0: cid }, kc: 1 },
+        stream: ["0", [[`item-${cid}`, -1, limit, false]], []],
+      });
+      startComponents({
+        s: ['<div id="items" phx-update="stream">', "</div>"],
+        0: { ...item(1, null), s: ["", ""] },
+        c: { 1: component("item-1", "first") },
+      });
+      update({ 0: item(2, 1), c: { 2: component("item-2", "second") } });
+      expect(find("#item-2")).toBeNull();
+      expect(pushed).toEqual([[2]]);
+      update({ 0: item(2, null) });
+      expect(find("#item-2").textContent).toBe("second");
+    });
 
     test("report a component that is removed before it is shown", () => {
       startComponents({ 0: "", s: ['<div id="lock">', "</div>"] });
@@ -913,6 +1158,225 @@ describe("locked elements", () => {
       expect(find("#c").textContent).toBe("0");
       ack(outer);
       expect(find("#c")).toBeNull();
+    });
+    // The rendered tree drops a stream item once it is on the page. A full
+    // render of the LiveView then no longer reaches the components inside.
+    describe("in a stream item", () => {
+      const componentDiff = (diff: object) => ({ c: { 1: diff } });
+      // Render the component with the CID 1 inside of the item "a".
+      const startItem = (component: object) =>
+        startComponents({
+          0: {
+            k: { 0: { 0: "a", 1: 1 }, kc: 1 },
+            stream: ["0", [["a", -1, null, false]], []],
+            s: ['<li id="', '">', "</li>"],
+          },
+          1: "0",
+          ...componentDiff(component),
+          s: [
+            '<ul id="items" phx-update="stream">',
+            '</ul><button id="count">',
+            "</button>",
+          ],
+        });
+
+      test("keep children added while the component is locked by another view", () => {
+        startItem(component("parent", ""));
+        const other = document.createElement("div");
+        other.id = "other";
+        other.setAttribute("data-phx-session", "other");
+        document.body.appendChild(other);
+        const owner = simulateJoinedView(other, socket);
+        const [ref] = owner.putRef(
+          [{ el: find("#parent"), lock: true, loading: true }],
+          "event",
+          "click",
+        );
+        update({ c: { 1: { 0: 2 }, 2: component("child", "new") } });
+        expect(find("#child")).toBeNull();
+        // Both destruction replies could arrive before the other view unlocks.
+        expect(pushed).toEqual([]);
+        owner.undoRefs(ref, "event");
+        expect(find("#child").textContent).toBe("new");
+      });
+
+      test("retry a nested stream component even when its parent also changed", () => {
+        startComponents({
+          s: ['<div id="items" phx-update="stream">', "</div>"],
+          0: {
+            s: ["", ""],
+            k: { 0: { 0: 1 }, kc: 1 },
+            stream: ["0", [["parent", -1, null, false]], []],
+          },
+          c: {
+            1: {
+              s: [
+                '<div id="parent"><span>',
+                '</span><div id="inner" phx-update="stream">',
+                "</div></div>",
+              ],
+              0: "old",
+              1: {
+                s: ["", ""],
+                k: { 0: { 0: 2 }, kc: 1 },
+                stream: ["1-0", [["child", -1, null, false]], []],
+              },
+              r: 1,
+            },
+            2: component("child", "old"),
+          },
+        });
+        const ref = lock("#items");
+        update(componentDiff({ 0: "parent" }));
+        update({ c: { 2: { 0: "child" } } });
+        expect(find("#items").textContent).toBe("oldold");
+        ack(ref);
+        expect(find("#items").textContent).toBe("parentchild");
+      });
+
+      describe("with a form", () => {
+        const form = (cls: string, text: string) => ({ 0: cls, 1: text });
+        const state = () =>
+          `${find("#form").className} ${find("#text").textContent} ${find("#count").textContent}`;
+        beforeEach(() => {
+          startItem({
+            ...form("v0", "0"),
+            s: [
+              '<div><form id="form" class="',
+              '"></form><p id="text">',
+              "</p></div>",
+            ],
+            r: 1,
+          });
+          expect(state()).toBe("v0 0 0");
+        });
+
+        test("apply a deferred update after the ack", () => {
+          const ref = lock("#form");
+          update(componentDiff(form("v1", "1")));
+          expect(state()).toBe("v0 phx-click-loading 1 0");
+          ack(ref);
+          expect(state()).toBe("v1 1 0");
+        });
+
+        test("apply a deferred update if the lock is around the component", () => {
+          const ref = lock("#a");
+          update(componentDiff(form("v1", "1")));
+          expect(state()).toBe("v0 0 0");
+          ack(ref);
+          expect(state()).toBe("v1 1 0");
+        });
+
+        test("apply a deferred update if the reply changes the LiveView", () => {
+          const ref = lock("#form");
+          update(componentDiff(form("v1", "1")));
+          view.undoRefs(ref, "event", null, () => update({ 1: "1" }));
+          expect(state()).toBe("v1 1 1");
+        });
+
+        // Two events are in flight. The form stays locked until the second reply.
+        test("apply the reply to a later event", () => {
+          lock("#form");
+          const second = lock("#form");
+          update(componentDiff(form("v1", "1")));
+          expect(state()).toBe("v0 phx-click-loading 1 0");
+          view.undoRefs(second, "event", null, () =>
+            update(componentDiff(form("v2", "2"))),
+          );
+          expect(state()).toBe("v2 2 0");
+        });
+
+        test("apply a reply that changes the component and releases another lock", () => {
+          const ref = lock("#count");
+          update({ 1: "1" });
+          view.undoRefs(ref, "event", null, () =>
+            update(componentDiff(form("v1", "1"))),
+          );
+          expect(state()).toBe("v1 1 1");
+        });
+      });
+
+      // The component renders a stream of its own.
+      describe("with a stream", () => {
+        const inner = (
+          inserts: [string, string][],
+          deletes: string[] = [],
+        ) => ({
+          0: {
+            k: {
+              ...inserts.map(([id, text]) => ({ 0: id, 1: text })),
+              kc: inserts.length,
+            },
+            stream: [
+              "1-0",
+              inserts.map(([id]) => [id, -1, null, false]).reverse(),
+              deletes,
+            ],
+          },
+        });
+        const items = () =>
+          Array.from(find("#inner").children)
+            .map((li) => `${li.id}:${li.textContent}`)
+            .join(" ");
+        beforeEach(() => {
+          const { 0: list } = inner([["x", "0"]]);
+          startItem({
+            0: { ...list, s: ['<li id="', '">', "</li>"] },
+            s: ['<div><ul id="inner" phx-update="stream">', "</ul></div>"],
+            r: 1,
+          });
+          expect(items()).toBe("x:0");
+        });
+
+        test("keep its operations if the LiveView renders", () => {
+          const ref = lock("#inner");
+          update(componentDiff(inner([["y", "1"]])));
+          update({ 1: "1" });
+          expect(items()).toBe("x:0");
+          ack(ref);
+          expect(items()).toBe("x:0 y:1");
+        });
+
+        // The reset takes the component off the page and adds it back.
+        describe("when the LiveView resets its stream and keeps the item", () => {
+          const reset = {
+            0: {
+              k: { 0: { 0: "a", 1: 1 }, kc: 1 },
+              stream: ["0", [["a", -1, null, false]], [], true],
+            },
+          };
+
+          test("delete items", () => {
+            const ref = lock("#items");
+            update(componentDiff(inner([], ["x"])));
+            update(reset);
+            ack(ref);
+            expect(items()).toBe("");
+          });
+
+          test("keep the order of items", () => {
+            update(componentDiff(inner([["y", "0"]])));
+            const ref = lock("#inner");
+            const { 0: diff } = inner([["y", "1"]]);
+            diff.stream[1] = [["y", 0, null, false]];
+            update(componentDiff({ 0: diff }));
+            update(reset);
+            expect(items()).toBe("x:0 y:0");
+            ack(ref);
+            expect(items()).toBe("x:0 y:1");
+          });
+        });
+
+        test("apply all of its operations after the ack", () => {
+          const ref = lock("#inner");
+          update(componentDiff(inner([["y", "1"]])));
+          update(componentDiff(inner([], ["x"])));
+          update(componentDiff(inner([["z", "2"]])));
+          expect(items()).toBe("x:0");
+          ack(ref);
+          expect(items()).toBe("y:1 z:2");
+        });
+      });
     });
   });
 

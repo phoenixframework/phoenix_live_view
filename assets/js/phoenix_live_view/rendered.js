@@ -18,6 +18,7 @@ import {
 
 import { isObject, isCid, deepClone } from "./utils";
 import { RenderingBuffer } from "./rendered/buffer";
+import { Stream } from "./stream";
 import { modifyRoot } from "./rendered/modify_root";
 import { logError } from "./diagnostics";
 
@@ -151,89 +152,11 @@ import { logError } from "./diagnostics";
 //
 // When a root leaves the DOM, revoke() removes its ID from `applied`.
 //
-// # Streams
+// A full render does not reach a component inside a stream item that is already
+// on the page, because the tree no longer contains the item. After a lock clears,
+// the view therefore also patches every component on the page that is not applied.
 //
-// The DOM holds the current stream items. The rendered tree only needs pending
-// changes. A diff includes `stream: [ref, inserts, deleteIds, reset]` and the
-// inserted items as comprehension entries.
-//
-// Rendering moves the operation and its entries into a queue keyed by stream ref.
-// Each patch tries the first operation in each queue. If a lock blocks an
-// operation, the next render retries it. Once DOMPatch confirms the update,
-// acknowledgeStream() removes the operation from the queue.
-//
-// For example, a list shows item A. The list pushed an event, for example with
-// phx-viewport-bottom, so it is locked.
-//
-//     <ul id="items" phx-update="stream" data-phx-ref-lock="4">
-//       <li id="a">A</li>
-//     </ul>
-//
-// Three diffs arrive before the server replies to the event.
-//
-// 1. The first diff inserts B with `stream: ["0", [["b", -1, null, false]], []]`.
-//    The stream has the ref "0". Each insert is [id, at, limit, updateOnly].
-//    This one adds the item with the ID "b" at the end (-1), without a limit,
-//    and also if the item is not on the page yet (updateOnly is false). The
-//    list of deleted IDs is empty. There is no fourth element, so the diff does
-//    not reset the stream.
-//
-//    toString() queues the operation and renders its item.
-//
-//        queue: [insert B]
-//        <ul id="items" phx-update="stream"><li id="b">B</li></ul>
-//
-//    DOMPatch leaves the locked list unchanged and does not confirm the
-//    operation, so the operation stays in the queue.
-//
-// 2. The second diff inserts C. One patch can apply both inserts, so
-//    mergeStream() adds C to the queued operation.
-//
-//        queue: [insert B and C]
-//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
-//
-// 3. The third diff deletes A. A patch runs deletions before inserts, so merging
-//    would change the order. The deletion becomes a second operation. toString()
-//    renders the first operation again.
-//
-//        queue: [insert B and C], [delete A]
-//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
-//
-// The page still shows only A. When the reply clears the lock, the view patches
-// twice.
-//
-// 4. toString() renders the first operation again.
-//
-//        <ul id="items" phx-update="stream"><li id="b">B</li><li id="c">C</li></ul>
-//
-//    DOMPatch inserts B and C and confirms the operation. acknowledgeStream()
-//    removes it and reports that the queue holds another operation.
-//
-//        queue: [delete A]
-//
-//    The page now contains:
-//
-//        <ul id="items" phx-update="stream">
-//          <li id="a">A</li>
-//          <li id="b">B</li>
-//          <li id="c">C</li>
-//        </ul>
-//
-// 5. The view patches again. toString() renders the list without items and
-//    passes on the deletion.
-//
-//        <ul id="items" phx-update="stream"></ul>
-//
-//    DOMPatch removes A and confirms the operation.
-//
-//        queue: empty
-//
-//    The page now contains:
-//
-//        <ul id="items" phx-update="stream">
-//          <li id="b">B</li>
-//          <li id="c">C</li>
-//        </ul>
+// Pending changes of streams are not part of the tree, see stream.ts.
 
 // Avoid scanning the DOM to prune small sets.
 const MIN_PRUNE_SIZE = 1000;
@@ -261,9 +184,13 @@ export default class Rendered {
     this.pruneAt = MIN_PRUNE_SIZE;
     // Magic IDs of roots rendered in full during this render.
     this.emitted = new Set();
-    // Pending operations grouped by stream ref. A lock can delay several
-    // operations.
+    // Pending changes by stream ref.
     this.streams = new Map();
+    // Preserve the order of deferred operations across streams in the same container.
+    this.streamOrder = 0;
+    // The templates visited by the current render: CIDs, and null for the
+    // LiveView's own template.
+    this.visited = new Set();
     // Count full root renders and stream operations. Each root compares the count
     // before and after rendering its children. If it changed, skipping the root
     // would drop a descendant's update, even across component boundaries.
@@ -280,12 +207,25 @@ export default class Rendered {
   }
 
   toString() {
+    this.visited = new Set([null]);
     const result = this.recursiveToString(this.rendered, {}, null);
-    // A full render visits all reachable streams, even inside skippable roots.
-    // Drop queues for streams the server removed.
-    const refs = new Set([...result.streams].map(([ref]) => ref));
-    this.streams.forEach((_, ref) => refs.has(ref) || this.streams.delete(ref));
+    this.dropRemovedStreams(result.streams);
     return result;
+  }
+
+  /**
+   * A render visits all streams in the templates it renders, even inside
+   * skippable roots. Drop the changes of streams that the server removed from
+   * these templates.
+   *
+   * Keep the changes of components that the render did not visit. A full render
+   * does not reach a component inside a stream item that is already on the page.
+   */
+  dropRemovedStreams(streams) {
+    const refs = new Set([...streams].map(({ ref }) => ref));
+    this.streams.forEach(({ cid }, ref) => {
+      if (!refs.has(ref) && this.visited.has(cid)) this.streams.delete(ref);
+    });
   }
 
   // cid identifies the subtree being rendered to the buffer: null for the root
@@ -299,7 +239,7 @@ export default class Rendered {
       mergedBy === bufferClass ? preMerge : undefined,
       cid,
     );
-    const output = { buffer, streams: new Set() };
+    const output = { buffer, streams: new Set(), cid };
     this.toOutputBuffer(rendered, null, output, rootAttrs);
     return { buffer: buffer.toString(), streams: output.streams };
   }
@@ -359,15 +299,24 @@ export default class Rendered {
     return this.rendered[COMPONENTS][cid]?.reported === report;
   }
 
-  /** Remove the applied operation and return whether another patch is needed. */
-  acknowledgeStream(ref) {
-    const [_applied, ...rest] = this.streams.get(ref) || [];
-    if (rest.length > 0) {
-      this.streams.set(ref, rest);
-    } else {
-      this.streams.delete(ref);
+  /**
+   * Whether the page shows the latest content of the component. The view uses
+   * this to find components that a full render did not reach.
+   */
+  isApplied(cid) {
+    if (!this.applied.has(this.componentMagicID(cid))) return false;
+    for (const stream of this.streams.values()) {
+      if (stream.cid === cid) return false;
     }
-    return rest.length > 0;
+    return true;
+  }
+
+  /**
+   * Keep any changes that a lock blocked when the page patched the stream.
+   */
+  acknowledgeStream(ref, deferredItems) {
+    const isDone = this.streams.get(ref).acknowledge(deferredItems);
+    if (isDone) this.streams.delete(ref);
   }
 
   /**
@@ -377,7 +326,7 @@ export default class Rendered {
    * never received their content.
    *
    * (The only caller is View.deferComponent(). It renders a component in a locked
-   * element only to move its stream operations into the queue.)
+   * element only to store its stream changes.)
    */
   discard() {
     this.emitted.clear();
@@ -414,14 +363,14 @@ export default class Rendered {
   }
 
   /**
-   * Return component IDs reachable from the tree or queued stream entries. A
+   * Return component IDs reachable from the tree or pending stream items. A
    * deferred component can still appear in a later patch, so the view must check
    * reachability before reporting it as removed.
    *
    * Check the DOM first. Components in stream items already on the page may no
    * longer appear in the tree.
    */
-  reachableCIDs() {
+  reachableCIDs(shown) {
     const cids = new Set();
     const visit = (rendered) => {
       if (typeof rendered === "number") {
@@ -437,10 +386,11 @@ export default class Rendered {
       }
     };
     visit(this.rendered);
-    this.streams.forEach((operations) =>
-      operations.forEach(({ entries }) =>
-        entries.forEach(({ item }) => visit(item)),
-      ),
+    // A component in an acknowledged stream item is no longer reachable
+    // from the LiveView template, but it can still render deferred children.
+    shown.forEach(visit);
+    this.streams.forEach(({ items }) =>
+      items.forEach(({ item }) => visit(item)),
     );
     return cids;
   }
@@ -655,13 +605,18 @@ export default class Rendered {
   }
 
   componentToString(cid) {
+    this.visited = new Set();
     const { buffer: str, streams } = this.recursiveCIDToString(cid);
+    this.dropRemovedStreams(streams);
     const [strippedHTML, _before, _after] = modifyRoot(str, {});
     return { buffer: strippedHTML, streams: streams };
   }
 
   pruneCIDs(cids) {
     cids.forEach((cid) => delete this.rendered[COMPONENTS][cid]);
+    this.streams.forEach(({ cid }, ref) => {
+      if (cids.includes(cid)) this.streams.delete(ref);
+    });
   }
 
   // private
@@ -723,7 +678,7 @@ export default class Rendered {
     const emitCountBefore = this.emitCount;
     this.dynamicsToBuffer(rendered, statics, templates, output);
 
-    // For example, an unchanged component can contain a stream with a queued
+    // For example, an unchanged component can contain a stream with a pending
     // insert. Rendering that stream increments the counter. Replacing the
     // component with an empty skip tag here would throw away the inserted row.
     if (isRoot) {
@@ -776,44 +731,32 @@ export default class Rendered {
       }),
     );
 
-    // A stream operation reaches the page in two steps.
-    //
-    // 1. Queue: move a new operation from the tree into `this.streams`, together
-    //    with the items it inserts. The tree only keeps `streamRef`, which
-    //    later renders use to find the queue.
-    // 2. Emit: put the first queued operation into the output. It can be the new
-    //    operation or an older one that a patch could not apply. It stays in
-    //    the queue until acknowledgeStream() removes it.
-    //
-    // Every operation takes both steps, also when no lock is involved.
+    // Store the changes to a stream until the page shows them, see stream.ts.
     if (rendered[STREAM]) {
-      const stream = rendered[STREAM];
-      const [ref, _inserts, deleteIds, reset] = stream;
+      const [ref, inserts, deleteIds, reset] = rendered[STREAM];
       rendered.streamRef = ref;
-      // Queue the new operation with the items it inserts.
       if (entries.length > 0 || deleteIds.length > 0 || reset) {
-        // a reset replaces everything before it
-        const operations = (!reset && this.streams.get(ref)) || [];
-        const last = operations[operations.length - 1];
-        // Merge consecutive operations when one patch can apply both.
-        if (!last || !this.mergeStream(last, stream, entries)) {
-          operations.push({ stream, entries });
+        if (!this.streams.has(ref)) {
+          this.streams.set(ref, new Stream(ref, output.cid));
         }
-        this.streams.set(ref, operations);
+        const ordered =
+          inserts.length === entries.length
+            ? [...inserts].reverse()
+            : this.legacyStreamInserts(inserts, entries);
+        this.streams
+          .get(ref)
+          .add(ordered, entries, deleteIds, !!reset, this.streamOrder++);
         // Clear the entries so the next diff cannot merge unrelated items into
         // them.
         rendered[KEYED] = { [KEYED_COUNT]: 0 };
       }
       delete rendered[STREAM];
     }
-    if (this.streams.has(rendered.streamRef)) {
-      // Emit the first queued operation: pass it on to DOMPatch and render its
-      // items in place of the entries from the tree, which step 1 cleared.
-      // Later operations wait for the next patch. Increment emitCount so
-      // enclosing roots include this update.
-      const [next] = this.streams.get(rendered.streamRef);
-      output.streams.add(next.stream);
-      entries = next.entries;
+    const stream = this.streams.get(rendered.streamRef);
+    if (stream) {
+      // Increment emitCount so enclosing roots include this update.
+      output.streams.add(stream);
+      entries = [...stream.items.values()];
       this.emitCount++;
     }
 
@@ -826,37 +769,26 @@ export default class Rendered {
     });
   }
 
-  // Try to combine two stream operations into one patch. Return false if they need
-  // separate patches.
-  mergeStream(last, [_ref, inserts, deleteIds], entries) {
-    const [ref, lastInserts, ...rest] = last.stream;
-    // Merging would run these deletions before the previous inserts.
-    if (deleteIds.length > 0) return false;
-
-    // 1. all items are different
-    const lastIds = lastInserts.map(([id]) => id);
-    if (!inserts.some(([id]) => lastIds.includes(id))) {
-      // Insert metadata lists the newest item first. Entries follow insertion
-      // order.
-      last.stream = [ref, [...inserts, ...lastInserts], ...rest];
-      last.entries = [...last.entries, ...entries];
-      return true;
-    }
-
-    // 2. a single item is updated again; it keeps its position
-    const [[id, _at, _limit, updateOnly]] = inserts;
-    const index = lastIds.indexOf(id);
-    const canReplace =
-      inserts.length === 1 &&
-      entries.length === 1 &&
-      // If the template filtered items, we cannot match inserts to entries by
-      // index.
-      lastInserts.length === last.entries.length &&
-      // a limit could have removed the earlier item
-      [...inserts, ...lastInserts].every(([, , limit]) => limit === null) &&
-      lastInserts[index][3] === updateOnly;
-    if (canReplace) last.entries[lastIds.length - 1 - index] = entries[0];
-    return canReplace;
+  // TODO: remove in LiveView 1.4
+  //
+  // Servers before LiveView 1.3 also send inserts that have no entry: items that
+  // the template filters, and all but the last insert of an item that one render
+  // inserts multiple times. We then cannot match inserts to entries by position,
+  // so we read the IDs from the HTML. Return one insert for each entry, oldest
+  // first. If there are multiple inserts for an item, the first one decides where
+  // to add it, as later ones update the item in place.
+  legacyStreamInserts(inserts, entries) {
+    // Inserts list the newest item first, so the first insert wins.
+    const byId = new Map(inserts.map((insert) => [insert[0], insert]));
+    const template = document.createElement("template");
+    return entries.map(({ item, statics, templates }) => {
+      const buffer = new RenderingBuffer(undefined, null);
+      const output = { buffer, streams: new Set(), cid: null };
+      this.dynamicsToBuffer(item, statics, templates, output);
+      template.innerHTML = buffer.toString();
+      const id = template.content.firstElementChild?.id;
+      return byId.get(id) || [id, -1, null, false];
+    });
   }
 
   dynamicToBuffer(rendered, templates, output) {
@@ -880,6 +812,7 @@ export default class Rendered {
       const attrs = { [PHX_COMPONENT]: cid, [PHX_VIEW_REF]: this.viewId };
       component.magicId = this.componentMagicID(cid);
       delete component.reported;
+      this.visited.add(cid);
       return this.recursiveToString(component, attrs, cid);
     } else {
       logError(

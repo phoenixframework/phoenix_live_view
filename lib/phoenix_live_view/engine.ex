@@ -369,6 +369,11 @@ defmodule Phoenix.LiveView.Engine do
 
   ## Entry point for rendered structs
 
+  defp bind_pattern({:when, meta, [pattern, guard]}, var),
+    do: {:when, meta, [bind_pattern(pattern, var), guard]}
+
+  defp bind_pattern(pattern, var), do: {:=, [], [pattern, var]}
+
   defp new_var(counter) do
     i = :counters.get(counter, 1)
     :counters.add(counter, 1, 1)
@@ -521,12 +526,19 @@ defmodule Phoenix.LiveView.Engine do
           end
         end
 
+      # Entries of a stream are keyed by the DOM ID, see LiveStream.annotate_comprehension/2.
+      elem_var = new_var(state.counter)
+
       entry =
         quote do
-          {unquote(key_expr), %{unquote_splicing(Map.to_list(variables))}, unquote(dynamic)}
+          {Phoenix.LiveView.LiveStream.entry_key(
+             unquote(gen_var),
+             unquote(elem_var),
+             unquote(key_expr)
+           ), %{unquote_splicing(Map.to_list(variables))}, unquote(dynamic)}
         end
 
-      gen = {:<-, gen_meta, [gen_pattern, gen_var]}
+      gen = {:<-, gen_meta, [bind_pattern(gen_pattern, elem_var), gen_var]}
       for = {:for, meta, [gen | filters] ++ [[do: entry]]}
 
       quote do

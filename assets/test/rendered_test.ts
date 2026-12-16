@@ -548,61 +548,42 @@ describe("Rendered", () => {
       return { rendered, texts: texts.map((text) => text.slice(1)) };
     };
 
+    const none = new Set<string>();
+
     test("are rendered until they are acknowledged", () => {
       const { rendered } = render([items("a"), ["ref", [insert("a")], []]]);
       expect(rendered.toString().buffer).toBe('<li id="a">a</li>');
-      rendered.acknowledgeStream("ref");
+      rendered.acknowledgeStream("ref", none);
       expect(rendered.toString()).toEqual({ buffer: "", streams: new Set() });
     });
 
-    test("are rendered one operation at a time", () => {
-      const { rendered } = render(
-        [items("a"), ["ref", [insert("a")], []]],
-        [items("b"), ["ref", [insert("b")], ["a"]]],
-      );
-      const [a, b] = ["a", "b"].map((id) => `<li id="${id}">${id}</li>`);
-      expect(rendered.toString().buffer).toBe(a);
-      expect(rendered.acknowledgeStream("ref")).toBe(true);
-      expect(rendered.toString().buffer).toBe(b);
-      expect(rendered.acknowledgeStream("ref")).toBe(false);
-      expect(rendered.toString().buffer).toBe("");
-    });
-
-    test("are merged if they insert different items", () => {
+    test("keep all operations and the latest content of each item", () => {
       const { rendered, texts } = render(
         [items("a", "b"), ["ref", [insert("b"), insert("a")], ["x"]]],
-        [items("c", "d"), ["ref", [insert("d"), insert("c")], []]],
+        [items("a 2", "c"), ["ref", [insert("c"), insert("a")], []]],
+        [items(), ["ref", [], ["b"]]],
       );
-      expect(texts).toEqual(["a", "b", "c", "d"]);
-      expect([...rendered.toString().streams]).toEqual([
-        ["ref", ["d", "c", "b", "a"].map(insert), ["x"]],
+      expect(texts).toEqual(["a 2", "c"]);
+      const [{ operations }] = [...rendered.toString().streams] as any[];
+      // Inserts list the oldest item first.
+      expect(operations).toMatchObject([
+        { inserts: ["a", "b"].map(insert), deleteIds: ["x"], reset: false },
+        { inserts: ["a", "c"].map(insert), deleteIds: [], reset: false },
+        { inserts: [], deleteIds: ["b"], reset: false },
       ]);
-      expect(rendered.acknowledgeStream("ref")).toBe(false);
     });
 
-    test("are merged if they update a single item", () => {
-      const { rendered, texts } = render(
-        [items("a", "b"), ["ref", [insert("b"), insert("a")], []]],
-        [items("a 2"), ["ref", [insert("a")], []]],
-        [items("a 3"), ["ref", [insert("a")], []]],
-      );
-      // Updating an item preserves its position.
-      expect(texts).toEqual(["a 3", "b"]);
-      expect([...rendered.toString().streams]).toEqual([
-        ["ref", [insert("b"), insert("a")], []],
+    test("only keep the content of items that a lock blocked", () => {
+      const { rendered } = render([
+        items("a", "b"),
+        ["ref", [insert("b"), insert("a")], ["x"]],
       ]);
-      expect(rendered.acknowledgeStream("ref")).toBe(false);
-    });
-
-    test("are not merged if a limit could remove an updated item", () => {
-      const { rendered, texts } = render(
-        [items("a"), ["ref", [insert("a")], []]],
-        [items("b"), ["ref", [["b", -1, -1, false]], []]],
-        [items("a 2"), ["ref", [insert("a")], []]],
-      );
-      expect(texts).toEqual(["a", "b"]);
-      expect(rendered.acknowledgeStream("ref")).toBe(true);
-      expect(rendered.toString().buffer).toContain("a 2");
+      rendered.acknowledgeStream("ref", new Set(["b"]));
+      const { buffer, streams } = rendered.toString();
+      expect(buffer).toBe('<li id="b">b</li>');
+      expect(([...streams] as any[])[0].operations).toEqual([]);
+      rendered.acknowledgeStream("ref", none);
+      expect(rendered.toString().buffer).toBe("");
     });
 
     test("skip previous operations on reset", () => {
@@ -611,7 +592,30 @@ describe("Rendered", () => {
         [items("b"), ["ref", [insert("b")], [], true]],
       );
       expect(texts).toEqual(["b"]);
-      expect(rendered.acknowledgeStream("ref")).toBe(false);
+      const [{ operations }] = [...rendered.toString().streams] as any[];
+      expect(operations).toMatchObject([
+        { inserts: [insert("b")], deleteIds: [], reset: true },
+      ]);
+    });
+
+    // TODO: remove in LiveView 1.4
+    test("match inserts of servers before LiveView 1.3 by the ID in the HTML", () => {
+      // One render inserts a, b (filtered by the template), c, and a again.
+      const { rendered, texts } = render([
+        items("c", "a 2"),
+        [
+          "ref",
+          [insert("a"), insert("c"), insert("b"), ["a", 0, 5, false]],
+          [],
+        ],
+      ]);
+      expect(texts).toEqual(["c", "a 2"]);
+      const [{ operations, items: content }] = [
+        ...rendered.toString().streams,
+      ] as any[];
+      // The first insert of a decides where to add it.
+      expect(operations[0].inserts).toEqual([insert("c"), ["a", 0, 5, false]]);
+      expect([...content.keys()]).toEqual(["c", "a"]);
     });
 
     test("are forgotten if the server removes them", () => {

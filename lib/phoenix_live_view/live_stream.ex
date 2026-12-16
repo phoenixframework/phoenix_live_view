@@ -78,9 +78,25 @@ defmodule Phoenix.LiveView.LiveStream do
 
   def mark_consumable(collection), do: collection
 
+  def entry_key(%LiveStream{}, {dom_id, _item}, _key), do: dom_id
+  def entry_key(_collection, _entry, key), do: key
+
+  # The client matches inserts to entries by position, so we only send inserts that
+  # have an entry. An insert has no entry if the comprehension filters the item, or
+  # if a later insert of the same item replaces it. In the latter case, we keep the
+  # options of the first insert, because later ones update the item in place.
+  #
+  # Entries follow insertion order, while inserts list the newest item first.
   def annotate_comprehension(comprehension, %Phoenix.LiveView.LiveStream{} = stream) do
+    options =
+      for {id, at, _item, limit, update_only} <- stream.inserts,
+          into: %{},
+          do: {id, [id, at, limit, update_only]}
+
     inserts =
-      for {id, at, _item, limit, update_only} <- stream.inserts, do: [id, at, limit, update_only]
+      Enum.reduce(comprehension.entries, [], fn {id, _vars, _render}, acc ->
+        [Map.fetch!(options, id) | acc]
+      end)
 
     data = [stream.ref, inserts, stream.deletes]
 

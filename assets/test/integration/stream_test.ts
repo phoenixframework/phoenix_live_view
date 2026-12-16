@@ -1,0 +1,219 @@
+import { Socket } from "phoenix";
+import LiveSocket from "phoenix_live_view/live_socket";
+import { rootContainer, simulateJoinedView } from "../test_helpers";
+
+describe("streams", () => {
+  type Insert = [id: string, at?: number, limit?: number];
+  let socket: LiveSocket;
+  let view: any;
+  let calls: string[];
+
+  const find = (selector: string): HTMLElement =>
+    document.querySelector(selector)!;
+  const ids = (selector: string) =>
+    Array.from(find(selector).children)
+      .map(({ id }) => id)
+      .join(" ");
+  const stream = (
+    ref: string,
+    inserts: Insert[],
+    deletes: string[] = [],
+    reset = false,
+  ) => ({
+    k: { ...inserts.map(([id]) => ({ 0: id })), kc: inserts.length },
+    stream: [
+      ref,
+      inserts
+        .map(([id, at = -1, limit = null]) => [id, at, limit, false])
+        .reverse(),
+      deletes,
+      ...(reset ? [true] : []),
+    ],
+  });
+  const initial = (...args: Parameters<typeof stream>) => ({
+    ...stream(...args),
+    s: ['<li id="', '" phx-hook="Hook"></li>'],
+  });
+  const list = (id: string, ...args: Parameters<typeof stream>) => ({
+    0: initial(...args),
+    s: [`<ul id="${id}" phx-update="stream">`, "</ul>"],
+  });
+  const update = (diff: object) => view.update(diff, []);
+
+  beforeEach(() => {
+    calls = [];
+    const Hook = {
+      mounted(this: any) {
+        calls.push(`mounted ${this.el.id}`);
+      },
+      destroyed(this: any) {
+        calls.push(`destroyed ${this.el.id}`);
+      },
+    };
+    socket = new LiveSocket("/live", Socket, { hooks: { Hook } });
+    const root = rootContainer("");
+    root.setAttribute("data-phx-session", "session");
+    view = simulateJoinedView(root, socket);
+  });
+
+  afterEach(() => {
+    socket.destroyAllViews();
+    document.body.innerHTML = "";
+  });
+
+  // Moving an item while morphdom adds its siblings caused an endless loop.
+  test("add items at a positive index together with their container", () => {
+    update({ 0: "", s: ["", ""] });
+    update({ 0: list("list", "0", [["a", 1], ["b", 1], ["c", 1]]) }); // prettier-ignore
+    expect(ids("#list")).toBe("a c b");
+    expect(calls.sort()).toEqual(["mounted a", "mounted b", "mounted c"]);
+  });
+
+  test.each([0, 1])("move to a new list at position %i", (to) => {
+    const from = 1 - to;
+    update({
+      [from]: list("one", "0", [["a"], ["b"]]),
+      [to]: "",
+      s: ["", "", ""],
+    });
+    const b = find("#b");
+    calls = [];
+    update({
+      [from]: { 0: stream("0", [], ["b"]) },
+      [to]: list("two", "1", [["b"]]),
+    });
+    expect(find("#two > #b")).toBe(b);
+    expect(b.getAttribute("data-phx-stream")).toBe("1");
+    update({ [from]: { 0: stream("0", [], [], true) } });
+    expect(find("#two > #b")).toBe(b);
+    expect(calls).toEqual(["destroyed a"]);
+  });
+
+  describe("two streams sharing a container", () => {
+    beforeEach(() => {
+      update({
+        0: initial("0", [["a"]]),
+        1: initial("1", [["b"]]),
+        s: ['<ul id="one" phx-update="stream">', "", "</ul>"],
+      });
+    });
+
+    test("insert, reset and delete by ref", () => {
+      expect(ids("#one")).toBe("a b");
+      update({ 0: stream("0", [["c"]]), 1: stream("1", [["d"]]) });
+      expect(ids("#one")).toBe("a b c d");
+      update({ 0: stream("0", [["e"]], [], true) });
+      expect(ids("#one")).toBe("b d e");
+      update({ 1: stream("1", [], ["d"]) });
+      expect(ids("#one")).toBe("b e");
+      update({ 1: stream("1", [], [], true) });
+      expect(ids("#one")).toBe("e");
+    });
+
+    test("a limit sees earlier inserts even if another stream later resets", () => {
+      const ref = view.ref;
+      view.putRef([{ el: find("#one"), lock: true }], "event", "click");
+      update({ 0: stream("0", [["c"]]) });
+      // The list is full, so the limit excludes d.
+      update({ 1: stream("1", [["d", -1, 3]]) });
+      update({ 0: stream("0", [], [], true) });
+      view.undoRefs(ref, "event");
+      expect(ids("#one")).toBe("b");
+    });
+
+    test("interleave inserts from different diffs while locked", () => {
+      const ref = view.ref;
+      view.putRef([{ el: find("#one"), lock: true }], "event", "click");
+      update({ 1: stream("1", [["c"]]) });
+      update({ 0: stream("0", [["d"]]) });
+      update({ 1: stream("1", [["e"]]) });
+      expect(ids("#one")).toBe("a b");
+      view.undoRefs(ref, "event");
+      expect(ids("#one")).toBe("a b c d e");
+    });
+  });
+
+  describe("with two lists", () => {
+    beforeEach(() => {
+      update({
+        0: list("one", "0", [["a"], ["b"], ["c"]]),
+        1: list("two", "1", [["x"], ["y"]]),
+        s: ["", "", ""],
+      });
+      calls = [];
+    });
+
+    test.each(["one", "two"])("move an item from list %s", (from) => {
+      const [id, [remove, insert]] =
+        from === "one" ? ["b", [0, 1]] : ["x", [1, 0]];
+      const el = find(`#${id}`);
+      update({
+        [remove]: { 0: stream(`${remove}`, [], [id]) },
+        [insert]: { 0: stream(`${insert}`, [[id, 1]]) },
+      });
+      expect(ids("#one")).toBe(from === "one" ? "a c" : "a x b c");
+      expect(ids("#two")).toBe(from === "one" ? "x b y" : "y");
+      expect(find(`#${id}`)).toBe(el);
+      expect(calls).toEqual([]);
+    });
+
+    test("delete an item that client code moved to another list", () => {
+      find("#two").prepend(find("#b"));
+      update({ 0: { 0: stream("0", [], ["b"]) } });
+      expect(ids("#one")).toBe("a c");
+      expect(ids("#two")).toBe("x y");
+      expect(calls).toEqual(["destroyed b"]);
+    });
+
+    test("reset leaves rows moved from another stream alone", () => {
+      find("#two").prepend(find("#b"));
+      update({ 1: { 0: stream("1", [["z"]], [], true) } });
+      expect(ids("#two")).toBe("b z");
+      update({ 0: { 0: stream("0", [], ["b"]) } });
+      expect(ids("#two")).toBe("z");
+    });
+
+    test("only defer deletion of the row in a locked destination", () => {
+      find("#two").prepend(find("#b"));
+      const ref = view.ref;
+      view.putRef([{ el: find("#two"), lock: true }], "event", "click");
+      update({ 0: { 0: stream("0", [["d"]], ["b", "c"]) } });
+      expect(ids("#one")).toBe("a d");
+      expect(ids("#two")).toBe("b x y");
+      update({ 0: { 0: stream("0", [["e"]]) } });
+      view.undoRefs(ref, "event");
+      expect(ids("#one")).toBe("a d e");
+      expect(ids("#two")).toBe("x y");
+      expect(view.rendered.streams.size).toBe(0);
+    });
+
+    test("confirm a move that client code already did", () => {
+      const b = find("#b");
+      find("#two").prepend(b);
+      update({
+        0: { 0: stream("0", [], ["b"]) },
+        1: { 0: stream("1", [["b", 1]]) },
+      });
+      expect(ids("#one")).toBe("a c");
+      expect(ids("#two")).toBe("x b y");
+      expect(find("#b")).toBe(b);
+      expect(calls).toEqual([]);
+    });
+
+    test("move an item into a locked list after the ack", () => {
+      const b = find("#b");
+      const ref = view.ref;
+      view.putRef([{ el: find("#two"), lock: true }], "event", "click");
+      update({
+        0: { 0: stream("0", [], ["b"]) },
+        1: { 0: stream("1", [["b", 0]]) },
+      });
+      expect(ids("#one")).toBe("a c");
+      expect(ids("#two")).toBe("x y");
+      view.undoRefs(ref, "event");
+      expect(ids("#two")).toBe("b x y");
+      expect(find("#b")).toBe(b);
+      expect(calls).toEqual([]);
+    });
+  });
+});

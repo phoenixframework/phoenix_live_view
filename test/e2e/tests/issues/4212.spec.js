@@ -3,31 +3,19 @@ import { syncLV } from "../../utils";
 
 // https://github.com/phoenixframework/phoenix_live_view/issues/4212
 //
-// stream_insert(..., at: idx) used to call insertBefore() inside
-// maybeReOrderStream, which detaches and re-attaches the moved DOM node and
-// fires extra disconnectedCallback / connectedCallback cycles on custom
-// elements. The fix routes the reorder through the atomic moveBefore() API
-// when the runtime supports it. We assert that connectedMoveCallback fires
-// (direct evidence that moveBefore was used) and that no spurious
-// disconnect happened on the just-inserted element.
-test("stream_insert with :at uses atomic moveBefore for the reorder", async ({
+// stream_insert(..., at: idx) used to append the new element and then move it with
+// insertBefore(), which detaches and re-attaches the DOM node and fires extra
+// disconnectedCallback / connectedCallback cycles on custom elements. Now, the
+// patch adds the element at its final position.
+test("stream_insert with :at connects the new element once", async ({
   page,
 }) => {
   await page.goto("/issues/4212");
   await syncLV(page);
 
-  const moveBeforeSupported = await page.evaluate(
-    () => typeof Element.prototype.moveBefore === "function",
-  );
-  if (!moveBeforeSupported) {
-    // eslint-disable-next-line playwright/no-skipped-test
-    test.skip();
-  }
-
   // wait for the SSR'd custom elements to be observable; we don't make a
   // strict assertion on the initial-mount log because morphdom's join-time
-  // reconciliation can produce extra disconnect/connect cycles outside the
-  // maybeReOrderStream path covered by this fix.
+  // reconciliation can produce extra disconnect/connect cycles.
   await expect
     .poll(
       async () =>
@@ -43,18 +31,9 @@ test("stream_insert with :at uses atomic moveBefore for the reorder", async ({
   await page.locator("#insert-at-1").click();
   await syncLV(page);
 
-  // The new element is added by morphdom's addChild (-> connectedCallback),
-  // and then maybeReOrderStream moves it to the at: 1 position. With the
-  // moveBefore fix, that reorder must produce a connectedMoveCallback and
-  // must NOT produce a disconnect on the just-inserted element.
   const log = await page.evaluate(() => window.__lvCustomElLog);
   const newEvents = log.filter((e) => e.id === "el-new1");
 
-  expect(newEvents).toEqual(
-    expect.arrayContaining([
-      { type: "connected", id: "el-new1" },
-      { type: "moved", id: "el-new1" },
-    ]),
-  );
-  expect(newEvents.filter((e) => e.type === "disconnected")).toEqual([]);
+  expect(newEvents).toEqual([{ type: "connected", id: "el-new1" }]);
+  await expect(page.locator("#items lv-custom-el").nth(1)).toHaveId("el-new1");
 });

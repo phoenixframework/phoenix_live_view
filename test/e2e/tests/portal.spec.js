@@ -74,29 +74,16 @@ test("streams work in teleported LiveComponent", async ({ page }) => {
   await page.goto("/portal?tick=false");
   await syncLV(page);
 
-  expect(
-    await page.evaluate(
-      () => document.querySelector("#stream-in-lc").children.length,
-    ),
-  ).toEqual(2);
+  const items = page.locator("#stream-in-lc > li");
+  await expect(items).toHaveCount(2);
   await page.getByRole("button", { name: "Prepend item", exact: true }).click();
-  await syncLV(page);
-  expect(
-    await page.evaluate(
-      () => document.querySelector("#stream-in-lc").children.length,
-    ),
-  ).toEqual(3);
+  await expect(items).toHaveCount(3);
   // https://github.com/phoenixframework/phoenix_live_view/issues/4101
-  // teleporting outside of live component works too
+  // The teleported hook uses pushEventTo, which sets no click loading class.
   await page
     .getByRole("button", { name: "Prepend item (teleported)", exact: true })
     .click();
-  await syncLV(page);
-  expect(
-    await page.evaluate(
-      () => document.querySelector("#stream-in-lc").children.length,
-    ),
-  ).toEqual(4);
+  await expect(items).toHaveCount(4);
 });
 
 test.describe("tooltip", () => {
