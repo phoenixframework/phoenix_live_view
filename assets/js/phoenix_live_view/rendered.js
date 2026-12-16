@@ -188,6 +188,9 @@ export default class Rendered {
     // The templates visited by the current render: CIDs, and null for the
     // LiveView's own template.
     this.visited = new Set();
+    // The number of merged diffs. Stream items remember it, as only the items of
+    // the latest diff have an entry in it.
+    this.mergeCount = 0;
     // Count full root renders and stream operations. Each root compares the count
     // before and after rendering its children. If it changed, skipping the root
     // would drop a descendant's update, even across component boundaries.
@@ -375,6 +378,7 @@ export default class Rendered {
     // them. What it keeps is tagged with the class that kept it, so a class
     // installed afterwards is never handed the previous one's data. The join
     // is skipped: there is no previous render to compare against.
+    this.mergeCount++;
     const bufferClass = this.bufferClass();
     this.bufferPreMerge = [
       bufferClass,
@@ -691,6 +695,8 @@ export default class Rendered {
         item: rendered[KEYED][i],
         statics,
         templates: keyedTemplates,
+        index: i,
+        mergeCount: this.mergeCount,
       }),
     );
 
@@ -724,9 +730,12 @@ export default class Rendered {
     }
 
     // Entries have no enter/exit calls. Open each entry explicitly so the buffer
-    // writes to the correct index in the diff.
-    entries.forEach(({ item, statics, templates }, i) => {
-      output.buffer.beginKeyedEntry(i);
+    // descends into the correct part of the diff. A pending stream item of an
+    // earlier diff has no entry in the latest one.
+    entries.forEach(({ item, statics, templates, index, mergeCount }) => {
+      output.buffer.beginKeyedEntry(
+        mergeCount === this.mergeCount ? index : null,
+      );
       this.dynamicsToBuffer(item, statics, templates, output);
       output.buffer.endKeyedEntry();
     });

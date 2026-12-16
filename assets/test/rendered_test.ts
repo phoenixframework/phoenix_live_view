@@ -5,6 +5,7 @@ import {
 } from "phoenix_live_view/rendered/buffer";
 import {
   STATIC,
+  STREAM,
   COMPONENTS,
   KEYED,
   KEYED_COUNT,
@@ -464,6 +465,51 @@ describe("Rendered", () => {
       rendered.toString();
 
       expect(seen).toEqual([false]);
+    });
+
+    test("only reports the stream items of the latest diff as changed", () => {
+      const seen: [string, boolean][] = [];
+      class StreamBuffer extends ReportingBuffer {
+        onExit({ node, index, changed }) {
+          if (typeof node[index] === "string")
+            seen.push([node[index], changed]);
+        }
+      }
+      const insert = (...ids: string[]) => ({
+        [KEYED]: { ...ids.map((id) => ({ 0: id })), [KEYED_COUNT]: ids.length },
+        [STREAM]: ["0", ids.map((id) => [id, -1, null, false]).reverse(), []],
+      });
+      const rendered = new Rendered(
+        "123",
+        {
+          0: { ...insert(), [STATIC]: ['<li id="', '"></li>'] },
+          [STATIC]: ["<ul>", "</ul>"],
+        },
+        () => StreamBuffer,
+      );
+      rendered.toString();
+      const update = (diff: object) => {
+        seen.length = 0;
+        rendered.mergeDiff(diff);
+        // A lock blocks the stream, so the items stay pending.
+        rendered.toString();
+        return seen;
+      };
+
+      expect(update({ 0: insert("a", "b") })).toEqual([
+        ["a", true],
+        ["b", true],
+      ]);
+      expect(update({ 0: insert("c", "a") })).toEqual([
+        ["b", false],
+        ["c", true],
+        ["a", true],
+      ]);
+      expect(update({})).toEqual([
+        ["b", false],
+        ["c", false],
+        ["a", false],
+      ]);
     });
 
     test("does not touch the diff when debugging is disabled", () => {
