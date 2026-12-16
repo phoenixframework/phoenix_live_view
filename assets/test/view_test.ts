@@ -982,6 +982,27 @@ describe("View + DOM", function () {
       expect(button.disabled).toEqual(true);
     });
 
+    test("empty disable-with preserves child elements when undone", function () {
+      const liveSocket = new LiveSocket("/live", Socket);
+      const el = liveViewDOM(`
+      <button phx-click="inc" phx-disable-with=""><span class="icon"></span> Increment</button>
+      `);
+      const button = el.querySelector("button")!;
+
+      const view = simulateJoinedView(el, liveSocket);
+      stubChannel(view);
+
+      view.pushEvent("click", button, el, "inc", {});
+      expect(button.disabled).toEqual(true);
+      expect(button.querySelector(".icon")).not.toBeNull();
+
+      const ref = parseInt(button.getAttribute("data-phx-ref-loading")!);
+      view.undoRefs(ref, "inc");
+      expect(button.disabled).toEqual(false);
+      expect(button.querySelector(".icon")).not.toBeNull();
+      expect(button.textContent).toEqual(" Increment");
+    });
+
     test("logs a diagnostic when invalid entries block a submit", () => {
       const liveSocket = new LiveSocket("/live", Socket);
       const el = liveViewDOM(`
