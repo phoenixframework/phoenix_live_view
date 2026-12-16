@@ -6,6 +6,7 @@ import {
   PHX_VIEW_REF,
   PHX_SKIP,
   PHX_MAGIC_ID,
+  PHX_STREAM_ID,
   REPLY,
   STATIC,
   TITLE,
@@ -187,7 +188,7 @@ export default class Rendered {
     this.magicId = 0;
     // Roots rendered in full during the current patch.
     this.emitted = [];
-    // Pending changes by stream ref.
+    // Pending changes by local stream ref, see reserveStreamRef().
     this.streams = new Map();
     // Preserve the order of deferred operations across streams in the same container.
     this.streamOrder = 0;
@@ -588,6 +589,7 @@ export default class Rendered {
     }
     if (pruneMagicId) {
       delete merged.magicId;
+      delete merged.streamRef;
     }
     if (merged.applied) merged.applied = false;
     return merged;
@@ -600,7 +602,10 @@ export default class Rendered {
         this.resetRoots(rendered[key], pruneMagicId);
       }
     }
-    if (pruneMagicId) delete rendered.magicId;
+    if (pruneMagicId) {
+      delete rendered.magicId;
+      delete rendered.streamRef;
+    }
     if (rendered.applied) rendered.applied = false;
   }
 
@@ -715,6 +720,34 @@ export default class Rendered {
     buffer.write(statics[statics.length - 1]);
   }
 
+  // Separate comprehensions can filter the same stream. Give each its own
+  // queue and row ownership, keeping the server ref for the first one.
+  // Reserve existing refs before allocating a new one, as keyed entries can
+  // change order. A list moving to a new template can reuse its previous ref.
+  reserveStreamRef(ref, output) {
+    if (!output.refs) {
+      const refs = (output.refs = new Set());
+      const visit = (node) => {
+        if (!isObject(node)) return;
+        if (node.streamRef) refs.add(node.streamRef);
+        for (const key in node) {
+          if (key === KEYED || /^\d+$/.test(key)) visit(node[key]);
+        }
+      };
+      if (this.mergeCount > 1) {
+        visit(
+          output.cid === null
+            ? this.rendered
+            : this.rendered[COMPONENTS][output.cid],
+        );
+      }
+    }
+    let local = ref;
+    for (let i = 1; output.refs.has(local); i++) local = `${ref}:${i}`;
+    output.refs.add(local);
+    return local;
+  }
+
   comprehensionToBuffer(rendered, templates, output) {
     const keyedTemplates = templates || rendered[TEMPLATES];
     const statics = this.templateStatic(rendered[STATIC], templates);
@@ -734,8 +767,12 @@ export default class Rendered {
 
     // Store the changes to a stream until the page shows them, see stream.ts.
     if (rendered[STREAM]) {
-      const [ref, inserts, deleteIds, reset] = rendered[STREAM];
-      rendered.streamRef = ref;
+      const [sourceRef, inserts, deleteIds, reset] = rendered[STREAM];
+      if (!rendered.streamRef || rendered.sourceRef !== sourceRef) {
+        rendered.sourceRef = sourceRef;
+        rendered.streamRef = this.reserveStreamRef(sourceRef, output);
+      }
+      const ref = rendered.streamRef;
       if (entries.length > 0 || deleteIds.length > 0 || reset) {
         if (!this.streams.has(ref)) {
           this.streams.set(ref, new Stream(ref, output.cid));
@@ -757,6 +794,13 @@ export default class Rendered {
     if (stream) {
       // Increment emitCount so enclosing roots include this update.
       output.streams.add(stream);
+      // Even if all inserts were deleted, limits may still affect the
+      // list. Identify the destination until StreamPatch consumes the marker.
+      if (!stream.items.size) {
+        output.buffer.write(
+          `<template ${PHX_STREAM_ID}="${encodeURIComponent(stream.ref)}"></template>`,
+        );
+      }
       entries = [...stream.items.values()];
       this.emitCount++;
     }

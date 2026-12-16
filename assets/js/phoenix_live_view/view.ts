@@ -1011,9 +1011,9 @@ export default class View {
     const { needsPatch, hasDeferred: hadDeferred } = this;
     this.needsPatch = false;
     let phxChildrenAdded = false;
-    const patchAll = () => {
+    const patchAll = (retry?: Set<Element>) => {
       this.liveSocket.time("full patch complete", () => {
-        if (this.renderAndPatch(null)) phxChildrenAdded = true;
+        if (this.renderAndPatch(null, retry)) phxChildrenAdded = true;
       });
     };
 
@@ -1032,12 +1032,21 @@ export default class View {
         isEmpty(diff) &&
         !this.parked.hasChildNodes() &&
         DOM.findComponent(this.id, cid);
+      // An empty reply contains no new work outside the deferred subtrees.
+      // Include locks that are still held so the patch can defer them again.
+      const retry =
+        needsPatch &&
+        isEmpty(diff) &&
+        !this.parked.hasChildNodes() &&
+        this.deferred.size
+          ? new Set(this.deferred.keys())
+          : undefined;
       this.deferred.clear();
       if (retryComponent) {
-        phxChildrenAdded = this.patchComponent(cid);
+        phxChildrenAdded = this.patchComponent(cid, retry);
       } else {
-        patchAll();
-        if (this.patchUnappliedComponents()) phxChildrenAdded = true;
+        patchAll(retry);
+        if (this.patchUnappliedComponents(retry)) phxChildrenAdded = true;
       }
     } else if (this.rendered!.isComponentOnlyDiff(diff)) {
       // When the diff only contains component diffs, then walk components
@@ -1115,7 +1124,7 @@ export default class View {
    * their pending stream changes and the changes from the latest diff still need a
    * patch.
    */
-  private patchUnappliedComponents(): boolean {
+  private patchUnappliedComponents(retry?: Set<Element>): boolean {
     const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
     let childrenAdded = false;
     // Visit parents first and recheck each child. A parent patch can remove
@@ -1124,23 +1133,23 @@ export default class View {
       const cid = this.componentID(el);
       if (!el.isConnected || cid === null || this.rendered!.isApplied(cid))
         return;
-      if (this.patchComponent(cid)) childrenAdded = true;
+      if (this.patchComponent(cid, retry)) childrenAdded = true;
     });
     return childrenAdded;
   }
 
-  private patchComponent(cid) {
+  private patchComponent(cid, retry?: Set<Element>) {
     const lock = this.closestLock(DOM.getComponent(this.id, cid).parentElement);
     if (lock) {
       this.markDeferred(lock, cid);
       this.deferComponent(cid);
       return false;
     }
-    return this.renderAndPatch(cid);
+    return this.renderAndPatch(cid, retry);
   }
 
   /** Render and patch one component, or the whole view if `cid` is null. */
-  private renderAndPatch(cid: number | null): boolean {
+  private renderAndPatch(cid: number | null, retry?: Set<Element>): boolean {
     const perform = () => {
       let html, streams;
       if (cid === null) {
@@ -1148,7 +1157,7 @@ export default class View {
       } else {
         ({ buffer: html, streams } = this.rendered!.componentToString(cid));
       }
-      const patch = new DOMPatch(this, this.el, html, streams, cid);
+      const patch = new DOMPatch(this, this.el, html, streams, cid, retry);
       return { patch, childrenAdded: this.performPatch(patch, true) };
     };
     const { patch, childrenAdded } = perform();
@@ -1156,7 +1165,10 @@ export default class View {
     // The patch skipped roots that it could not find. Render them in full. They
     // can be inside of a component that this render does not reach.
     this.rendered!.resetMissing(patch.missingRoots);
-    const results = [perform().childrenAdded, this.patchUnappliedComponents()];
+    const results = [
+      perform().childrenAdded,
+      this.patchUnappliedComponents(retry),
+    ];
     return childrenAdded || results.includes(true);
   }
 

@@ -61,6 +61,63 @@ describe("streams", () => {
     document.body.innerHTML = "";
   });
 
+  test("disjoint filters of one stream keep their own rows on join and reset", () => {
+    // Both comprehensions use the same ref, with opposite :if filters.
+    const rendered = {
+      0: list("left", "0", [["a"]]),
+      1: list("right", "0", [["b"]]),
+      s: ["", "", ""],
+    };
+    view.onJoin({ rendered, liveview_version: socket.version() });
+    expect([ids("#left"), ids("#right")]).toEqual(["a", "b"]);
+    const ref = view.ref;
+    view.putRef([{ el: find("#left"), lock: true }], "event", "click");
+    update({
+      0: { 0: stream("0", [["c"]], [], true) },
+      1: { 0: stream("0", [["d"]], [], true) },
+    });
+    expect([ids("#left"), ids("#right")]).toEqual(["a", "d"]);
+    view.undoRefs(ref, "event");
+    expect([ids("#left"), ids("#right")]).toEqual(["c", "d"]);
+    expect(view.rendered.streams.size).toBe(0);
+  });
+
+  test("reset two filters of one stream in the same list", () => {
+    update({
+      0: initial("0", [["a"]]),
+      1: initial("0", [["b"]]),
+      s: ['<ul id="items" phx-update="stream">', "", "</ul>"],
+    });
+    update({
+      0: stream("0", [["c"]], [], true),
+      1: stream("0", [["d"]], [], true),
+    });
+    expect(ids("#items")).toBe("c d");
+  });
+
+  test.each([false, true])(
+    "a deleted insert still applies its limit (locked=%s)",
+    (locked) => {
+      update({
+        0: initial("0", [["a"]]),
+        1: initial("1", []),
+        s: ['<ul id="items" phx-update="stream">', "", "</ul>"],
+      });
+      const ref = view.ref;
+      if (locked)
+        view.putRef([{ el: find("#items"), lock: true }], "event", "click");
+      update({ 1: stream("1", [["b", -1, -1]]) });
+      update({ 1: stream("1", [], ["b"]) });
+      if (locked) {
+        expect(ids("#items")).toBe("a");
+        view.undoRefs(ref, "event");
+      }
+      expect(ids("#items")).toBe("");
+      expect(find("#items").children).toHaveLength(0);
+      expect(view.rendered.streams.size).toBe(0);
+    },
+  );
+
   // Moving an item while morphdom adds its siblings caused an endless loop.
   test("add items at a positive index together with their container", () => {
     update({ 0: "", s: ["", ""] });

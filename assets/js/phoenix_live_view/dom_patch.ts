@@ -1,5 +1,7 @@
 import {
   PHX_COMPONENT,
+  PHX_REF_LOCK,
+  PHX_VIEW_REF,
   PHX_PRUNE,
   PHX_ROOT_ID,
   PHX_SESSION,
@@ -68,6 +70,8 @@ export default class DOMPatch {
   private deferredIDs = new Set<string>();
   // Roots inside of portals by magic ID, see findInPortals().
   private portalRoots?: Map<string, Element>;
+  private lockedComponents?: Map<string, Element>;
+  private retry?: Set<Element>;
 
   constructor(
     view: View,
@@ -75,6 +79,7 @@ export default class DOMPatch {
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
+    retry?: Set<Element>,
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
@@ -82,6 +87,7 @@ export default class DOMPatch {
     this.rootID = view.root.id;
     this.html = html;
     this.targetCID = targetCID;
+    this.retry = retry;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
@@ -157,6 +163,10 @@ export default class DOMPatch {
       : null;
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
+    // Let morphdom match unkeyed elements too. Along the paths to the locks,
+    // leave sibling subtrees alone. Once inside a lock, patch normally.
+    const retry = this.retry;
+    const ancestors = retry && this.retryAncestors(retry);
     // Skipped roots that a previous patch could not find, see onNodeAdded.
     const placeholders = new Set<Element>();
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
@@ -233,6 +243,23 @@ export default class DOMPatch {
             return;
           }
 
+          // A component patch only indexes its own subtree. Reuse a component
+          // moving from behind a lock, as a full patch would. Two nodes with
+          // the same key would confuse the next full patch.
+          if (this.targetCID !== null && el.hasAttribute(PHX_COMPONENT)) {
+            const existing = this.findInLocks(el);
+            if (existing) {
+              el.replaceWith(existing);
+              this.streamPatch.reuseItem(existing, el);
+              if (!this.skipCIDSibling(el)) {
+                morph(existing, el, false);
+                // morphdom would otherwise visit the old children of the
+                // placeholder a second time in handleNodeAdded.
+                el.replaceChildren();
+              }
+              return;
+            }
+          }
           if (DOM.isPhxUpdate(el, phxUpdate, [PHX_STREAM])) {
             this.streamPatch.patchContainer(el, el, isJoinPatch);
           }
@@ -337,6 +364,14 @@ export default class DOMPatch {
           (placeholders.has(el) ? added : updates).push(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          if (
+            ancestors?.has(fromEl.parentElement!) &&
+            fromEl !== targetContainer &&
+            !ancestors.has(fromEl) &&
+            !retry!.has(fromEl)
+          ) {
+            return false;
+          }
           if (this.streamPatch.streamById.size) {
             this.streamPatch.reuseItem(fromEl, toEl);
           }
@@ -725,7 +760,10 @@ export default class DOMPatch {
         const magicID = el.getAttribute(PHX_MAGIC_ID);
         if (magicID) this.deferredIDs.add(magicID);
         if (el.id) this.deferredIDs.add(el.id);
-        if (el instanceof HTMLTemplateElement) visit(el.content);
+        if (el instanceof HTMLTemplateElement) {
+          this.streamPatch.deferMarker(el);
+          visit(el.content);
+        }
       });
     };
     visit(toEl);
@@ -821,6 +859,47 @@ export default class DOMPatch {
         if (dest && dest !== source) this.view.parked.appendChild(el);
       });
     });
+  }
+
+  // Follow a portal back to its source, just like deferAncestors. Start a
+  // normal patch at the outermost retry root even if it contains other locks.
+  private retryAncestors(roots: Set<Element>) {
+    const ancestors = new Set<Element>();
+    roots.forEach((el) => {
+      const path: Element[] = [];
+      while (el !== this.targetContainer) {
+        const src = el.getAttribute(PHX_TELEPORTED_SRC);
+        const parent = src ? document.getElementById(src) : el.parentElement;
+        if (!parent || roots.has(parent)) return;
+        if (ancestors.has(parent)) break;
+        path.push(parent);
+        el = parent;
+      }
+      path.forEach((ancestor) => ancestors.add(ancestor));
+    });
+    return ancestors;
+  }
+
+  private findInLocks(el: Element): Element | null {
+    if (!this.lockedComponents) {
+      const roots = (this.lockedComponents = new Map<string, Element>());
+      const selector = `[${PHX_REF_LOCK}] [${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+      DOM.all(document, selector, (root) => {
+        if (
+          !this.targetContainer.contains(root) &&
+          this.view.ownsElement(root.closest(`[${PHX_REF_LOCK}]`)!)
+        ) {
+          roots.set(root.getAttribute(PHX_MAGIC_ID)!, root);
+        }
+      });
+    }
+    const existing = this.lockedComponents.get(el.getAttribute(PHX_MAGIC_ID)!);
+    return existing?.isConnected &&
+      !existing.contains(el) &&
+      existing.nodeName === el.nodeName &&
+      !this.targetContainer.contains(existing)
+      ? existing
+      : null;
   }
 
   private findInPortals(el: Element): Element | null {

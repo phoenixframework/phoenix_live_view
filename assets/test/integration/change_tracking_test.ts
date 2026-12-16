@@ -148,6 +148,36 @@ describe("applied roots", () => {
       );
     });
 
+    test.each(["old", "new", "changed"])(
+      "reuse the node from a locked parent (%s first)",
+      (order) => {
+        const el = root.querySelector(`#${from}`)!;
+        const original = root.querySelector("#card");
+        const ref = view.ref;
+        view.putRef([{ el, lock: true, loading: true }], "event", "click");
+        if (order === "new") add();
+        remove();
+        if (order === "old") add();
+        if (order === "changed") {
+          view.update(
+            { c: { [cids[to]]: { 0: card() }, 3: { 0: "changed" } } },
+            [],
+          );
+        }
+        expect(root.querySelectorAll("#card")).toHaveLength(1);
+        expect(root.querySelector(`#${to} #card`)).toBe(original);
+        // Force a view patch while the old parent is still frozen.
+        view.update({ 0: 1 }, []);
+        view.undoRefs(ref, "event");
+        expect(text(from)).toBe("");
+        expect(text(to)).toBe(
+          (order === "changed" ? "changed" : "text") + " function nested",
+        );
+        view.update({ c: { 3: { 0: "new" } } }, []);
+        expect(text(to)).toBe("new function nested");
+      },
+    );
+
     test("if the new parent updates first", () => {
       add();
       remove();

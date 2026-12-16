@@ -79,6 +79,7 @@ export const PHX_UPDATE = "update";
 export const PHX_PATCH_FOCUSED = "patch-focused";
 export const PHX_STREAM = "stream";
 export const PHX_STREAM_REF = "data-phx-stream";
+export const PHX_STREAM_ID = "data-phx-stream-id";
 export const PHX_PORTAL = "data-phx-portal";
 export const PHX_TELEPORTED_REF = "data-phx-teleported";
 export const PHX_TELEPORTED_SRC = "data-phx-teleported-src";

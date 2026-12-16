@@ -95,6 +95,30 @@ describe("Portal handling", () => {
       view = createViewWithPortal("root", { Hook }).view;
     });
 
+    test("an empty reply follows a portal to the lock and skips unrelated fields", () => {
+      update({
+        0: target(),
+        1: portal({
+          0: "before",
+          s: ['<input id="inside"><button id="submit">', "</button>"],
+        }),
+        s: ['<input id="outside">', "", ""],
+      });
+      const el = document.getElementById("submit")!;
+      const [ref] = view.putRef(
+        [{ el, lock: true, loading: true }],
+        "event",
+        "click",
+      );
+      update({ 1: { 0: { 0: "after" } } });
+      expect(el.textContent).toBe("before");
+      const inputs = Array.from(document.querySelectorAll("input"));
+      inputs.forEach((input) => (input.value = "draft"));
+      view.undoRefs(ref, "event");
+      expect(el.textContent).toBe("after");
+      expect(inputs.map((input) => input.value)).toEqual(["draft", "draft"]);
+    });
+
     test("restores a skipped portal when its target returns", () => {
       update({ 0: target(), 1: portal(content()), s: ["", "", ""] });
       const el = document.querySelector("#portal-target #label");

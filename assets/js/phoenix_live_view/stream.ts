@@ -1,4 +1,4 @@
-import { PHX_STREAM_REF } from "./constants";
+import { PHX_STREAM_REF, PHX_STREAM_ID } from "./constants";
 import DOM from "./dom";
 import type View from "./view";
 
@@ -246,6 +246,7 @@ export class StreamPatch {
   private callbacks: Callbacks;
   // Streams whose container this patch reached.
   private patched = new Set<Stream>();
+  private deferred = new Set<Stream>();
   // The new children of each patched container.
   private containers = new Map<
     Element,
@@ -279,23 +280,12 @@ export class StreamPatch {
     if (this.streams.size === 0 && !isJoinPatch) return false;
     const isNew = fromEl === toEl;
     const incoming = this.elementChildren(toEl);
-    // A diff without inserts doesn't identify the container. Remember the
-    // refs seen here, since client code can move rows between containers.
-    const refs: Set<string> =
-      (!isJoinPatch && DOM.private(fromEl, PHX_STREAM_REF)) || new Set();
     const matching = new Set<Stream>();
     for (const el of incoming) {
-      const stream = this.streamById.get(el.id);
-      if (stream) {
-        matching.add(stream);
-        refs.add(stream.ref);
-      }
+      const stream = this.streamById.get(el.id) ?? this.marker(el);
+      if (stream) matching.add(stream);
     }
-    this.streams.forEach((stream) => {
-      if (!stream.items.size && refs.has(stream.ref)) matching.add(stream);
-    });
     if (!matching.size && !isJoinPatch) return false;
-    DOM.putPrivate(fromEl, PHX_STREAM_REF, refs);
     matching.forEach((stream) => this.patched.add(stream));
 
     if (!isNew && !isJoinPatch && this.onlyUpdates(fromEl)) return false;
@@ -398,6 +388,21 @@ export class StreamPatch {
     if (ref !== null) this.setRef(fromEl, ref);
   }
 
+  private marker(el: Element) {
+    if (!(el instanceof HTMLTemplateElement)) return;
+    const ref = el.getAttribute(PHX_STREAM_ID);
+    if (ref === null) return;
+    el.remove();
+    for (const stream of this.streams) {
+      if (encodeURIComponent(stream.ref) === ref) return stream;
+    }
+  }
+
+  deferMarker(el: HTMLTemplateElement) {
+    const stream = this.marker(el);
+    if (stream) this.deferred.add(stream);
+  }
+
   /** Record that a lock blocked content of the item. */
   deferItem(el: Element) {
     this.deferredItems.add(el.id);
@@ -442,6 +447,7 @@ export class StreamPatch {
 
   // Return whether the patch applied the operations of the stream.
   private isApplied(stream: Stream): boolean {
+    if (this.deferred.has(stream)) return false;
     const { parked } = this.view;
     const { ref, operations, items } = stream;
     const isPatched = this.patched.has(stream);

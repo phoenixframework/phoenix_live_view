@@ -68,6 +68,44 @@ describe("locked elements", () => {
     expect(find("button")).toBe(button);
   });
 
+  test("an empty reply leaves an unrelated field alone after blur", () => {
+    const form = (text: string) =>
+      `<input id="field" phx-hook="Hook"><button>${text}</button>`;
+    start(form("Save"));
+    const ref = lock("button");
+    const field = find<HTMLInputElement>("#field");
+    field.focus();
+    field.value = "draft";
+    patch(form("Saved"));
+    field.blur();
+    calls = [];
+    ack(ref);
+    expect(find("button").textContent).toBe("Saved");
+    expect(find<HTMLInputElement>("#field").value).toBe("draft");
+    expect(calls).toEqual([]);
+  });
+
+  test("retry siblings of a nested lock when both locks clear", () => {
+    start("");
+    update({
+      0: "old",
+      1: 1,
+      s: [
+        "<form><section><p>",
+        '</p><div id="inner">',
+        "</div></section></form>",
+      ],
+      c: { 1: { 0: "old", s: ["<b>", "</b>"], r: 1 } },
+    });
+    lock("form");
+    const ref = lock("#inner");
+    update({ c: { 1: { 0: "new" } } });
+    update({ 0: "new" });
+    ack(ref);
+    expect(find("p").textContent).toBe("new");
+    expect(find("b").textContent).toBe("new");
+  });
+
   test("freeze a focused input, also with phx-patch-focused", () => {
     start('<input id="input" value="0">');
     const input = find<HTMLInputElement>("#input");
@@ -1179,6 +1217,27 @@ describe("locked elements", () => {
             "</button>",
           ],
         });
+
+      test("scope a retry inside a previously streamed component", () => {
+        startItem({
+          0: "before",
+          s: [
+            '<section id="parent"><input id="field"><button id="submit">',
+            "</button></section>",
+          ],
+          r: 1,
+        });
+        lock("#count");
+        const ref = lock("#submit");
+        update(componentDiff({ 0: "after" }));
+        update({ 1: "1" });
+        const field = find<HTMLInputElement>("#field");
+        field.value = "draft";
+        ack(ref);
+        expect(find("#count").textContent).toBe("1");
+        expect(find("#submit").textContent).toBe("after");
+        expect(field.value).toBe("draft");
+      });
 
       test("keep children added while the component is locked by another view", () => {
         startItem(component("parent", ""));

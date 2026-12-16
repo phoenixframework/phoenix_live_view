@@ -24,6 +24,7 @@ import {
   THROTTLED,
   PHX_PORTAL,
   PHX_STREAM,
+  PHX_STREAM_ID,
 } from "./constants";
 
 import { logError, type LogError } from "./diagnostics";
@@ -747,6 +748,12 @@ const DOM = {
       const toRemove: Array<ChildNode> = [];
       container.childNodes.forEach((childNode) => {
         if (!("id" in childNode) || !childNode.id) {
+          // StreamPatch consumes the marker even when there are no rows.
+          if (
+            childNode instanceof HTMLTemplateElement &&
+            childNode.hasAttribute(PHX_STREAM_ID)
+          )
+            return;
           // Skip warning if it's an empty text node (e.g. a new-line)
           const isEmptyTextNode =
             childNode.nodeType === Node.TEXT_NODE &&
