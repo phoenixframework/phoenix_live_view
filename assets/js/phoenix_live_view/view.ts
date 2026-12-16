@@ -100,15 +100,23 @@ export default class View {
   el: Element;
   isDead: boolean;
   root: View;
-  portalElementIds: Set<string>;
+  // Keep the wrapper even when its target leaves the document.
+  readonly portals = new Map<
+    string,
+    {
+      source: HTMLTemplateElement;
+      target: string;
+      wrapper: Element;
+    }
+  >();
   private channel: Channel;
   private rendered: Rendered | null;
   private flash: string | null;
   private parent: View | null;
   private ref: number;
   private lastAckRef: number | null;
-  // Keep nodes moved into locked subtrees here until we can reinsert them. Reusing
-  // the original nodes preserves hooks, input state and locks.
+  // Keep nodes here while their destination is locked or a portal target
+  // is missing. Reusing the original nodes preserves hooks, input state and locks.
   readonly parked = document.createElement("div");
   // Each lock can block a component patch or a full view patch (null).
   private deferred = new Map<Element, number | null>();
@@ -219,7 +227,6 @@ export default class View {
         flash: this.flash ?? undefined,
       };
     });
-    this.portalElementIds = new Set();
   }
 
   setHref(href) {
@@ -1012,8 +1019,11 @@ export default class View {
       });
     };
 
-    if (needsPatch) {
-      // A lock cleared. Apply the deferred updates, also if the reply has no diff.
+    const missingTargets = this.missingPortalTargets();
+    const targetReturned = () =>
+      missingTargets.some((target) => document.querySelector(target));
+    if (needsPatch || targetReturned()) {
+      // Apply deferred updates when a lock clears, even on an empty reply.
       // When only a component patch was blocked, an empty reply can retry
       // that component directly. Otherwise let the full patch rediscover
       // outstanding locks, including those in previously streamed components.
@@ -1055,8 +1065,17 @@ export default class View {
           }
         });
       });
+      // A component patch can bring back the target of a portal whose source is
+      // elsewhere. Apply the changes that the portal missed.
+      if (targetReturned()) {
+        patchAll();
+        if (this.patchUnappliedComponents()) phxChildrenAdded = true;
+      }
     } else if (!isEmpty(diff)) {
       patchAll();
+      if (targetReturned() && this.patchUnappliedComponents()) {
+        phxChildrenAdded = true;
+      }
     }
     // A patch may have discarded a lock without a reply.
     this.deferred.forEach((_, lock) => {
@@ -1155,8 +1174,21 @@ export default class View {
     return true;
   }
 
+  // The targets of portals whose content is parked until the target returns.
+  private missingPortalTargets(): string[] {
+    if (!this.portals.size || !this.parked.hasChildNodes()) return [];
+    const targets = new Set<string>();
+    this.portals.forEach(({ wrapper, target }) => {
+      if (this.parked.contains(wrapper)) targets.add(target);
+    });
+    return [...targets];
+  }
+
   private get hasDeferred() {
-    return this.deferred.size > 0;
+    return (
+      this.deferred.size > 0 ||
+      (this.portals.size > 0 && this.parked.hasChildNodes())
+    );
   }
 
   /** Record which view or component needs a patch when this lock clears. */
@@ -3044,15 +3076,6 @@ export default class View {
     return this.liveSocket.binding(kind);
   }
 
-  // phx-portal
-  pushPortalElementId(id) {
-    this.portalElementIds.add(id);
-  }
-
-  dropPortalElementId(id) {
-    this.portalElementIds.delete(id);
-  }
-
   destroyPortalElements() {
     // We only unload the socket if we navigate away
     // (for example for a form submit or external navigation)
@@ -3060,12 +3083,8 @@ export default class View {
     // In fact, we actually need to keep the portal elements in
     // case this is an external form submission from a teleported form.
     if (!this.liveSocket.unloaded) {
-      this.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          el.remove();
-        }
-      });
+      this.portals.forEach(({ wrapper }) => wrapper.remove());
+      this.portals.clear();
     }
   }
 }

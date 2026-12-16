@@ -61,8 +61,10 @@ export default class DOMPatch {
   private afterPhxChildAddedCallbacks: AfterPhxChildAddedCallback[];
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
-  // IDs and magic IDs recorded by deferLocked() for updates blocked by a lock.
+  // IDs of updates blocked by a lock or a missing portal target.
   private deferredIDs = new Set<string>();
+  // Roots inside of portals by magic ID, see findInPortals().
+  private portalRoots?: Map<string, Element>;
 
   constructor(
     view: View,
@@ -154,10 +156,22 @@ export default class DOMPatch {
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
-    // as the portal target itself could be at the end of the DOM,
-    // it may not be present while morphing previous parts;
-    // therefore we apply all teleports after the morphing is done+
-    let portalCallbacks: Array<() => void> = [];
+    // Targets may come after their sources. Patch portals after the main
+    // morph and keep any components moving into them until then.
+    let pendingPortals = new Map<HTMLTemplateElement, HTMLTemplateElement>();
+    // The destination of each incoming LiveComponent, by magic ID.
+    const portalComponents = new Map<string, HTMLTemplateElement>();
+    const queuePortal = (source: HTMLTemplateElement, template = source) => {
+      pendingPortals.set(source, template);
+      const visit = (content: DocumentFragment) =>
+        DOM.all(content, `[${PHX_COMPONENT}], template`, (el) => {
+          const id = el.getAttribute(PHX_MAGIC_ID);
+          if (id && el.hasAttribute(PHX_COMPONENT))
+            portalComponents.set(id, source);
+          if (DOM.isPortalTemplate(el)) visit(el.content);
+        });
+      visit(template.content);
+    };
 
     let externalFormTriggered: Element | null = null;
     let appliedStreams: Stream[] = [];
@@ -218,9 +232,20 @@ export default class DOMPatch {
             this.streamPatch.patchContainer(el, el, isJoinPatch);
           }
 
+          // A component can move out of a portal. The main morph does not index
+          // portal content, so replace the skip marker with the existing element.
+          // If the component also changed, only the roots inside it are skipped.
+          if (this.skipCIDSibling(el)) {
+            const existing = this.findInPortals(el);
+            if (existing) {
+              el.replaceWith(existing);
+              return;
+            }
+          }
+
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
+            queuePortal(el);
           }
 
           // hack to fix Safari handling of img srcset and video tags
@@ -279,7 +304,7 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
-          if (this.park(el)) {
+          if (this.park(el, portalComponents)) {
             return false;
           }
           if (this.maybePendingRemove(el)) {
@@ -287,19 +312,6 @@ export default class DOMPatch {
           }
           if (this.skipCIDSibling(el)) {
             return false;
-          }
-
-          if (DOM.isPortalTemplate(el)) {
-            // if the portal template itself is removed, remove the teleported element as well;
-            // we also perform a check after morphdom is finished to catch parent removals
-            const teleportedEl = document.getElementById(
-              el.content.firstElementChild?.id || "",
-            );
-            if (teleportedEl) {
-              teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded!(teleportedEl);
-              this.view.dropPortalElementId(teleportedEl.id);
-            }
           }
 
           return true;
@@ -370,7 +382,8 @@ export default class DOMPatch {
           // container attributes.
           if (DOM.isLocked(fromEl) && !DOM.isPhxChild(toEl)) {
             DOM.applyStickyOperations(fromEl);
-            this.deferLocked(fromEl, toEl);
+            view.markDeferred(fromEl, this.targetCID);
+            this.deferContent(fromEl, toEl);
             // Apply append and prepend updates immediately, even under a lock. The
             // server sends only the new children, and a later diff can overwrite
             // them before the lock clears.
@@ -409,7 +422,7 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            queuePortal(fromEl, toEl);
             return false;
           }
 
@@ -461,7 +474,7 @@ export default class DOMPatch {
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      return morphdom(targetContainer, source, morphCallbacks);
     };
 
     this.trackBeforeUpdated(container, container);
@@ -474,14 +487,18 @@ export default class DOMPatch {
       morph(targetContainer, html, this.targetCID === null);
       view.parked.remove();
 
-      // normal patch complete, teleport elements now
-      // and handle nested teleportation up to depth 5
-      let teleportCount = 0;
-      while (portalCallbacks.length > 0 && teleportCount < 5) {
-        const copy = portalCallbacks.slice();
-        portalCallbacks = [];
-        copy.forEach((callback) => callback());
-        teleportCount++;
+      // Restore parked portals first. Otherwise each portal patch would have to
+      // index the content of all others that are still parked.
+      this.restorePortals();
+
+      // Patch one level at a time, including nested portals up to depth 5.
+      for (let depth = 0; pendingPortals.size && depth < 5; depth++) {
+        const current = pendingPortals;
+        pendingPortals = new Map();
+        this.parkPortalComponents(current, portalComponents);
+        current.forEach((template, source) =>
+          this.teleport(source, template, morph),
+        );
       }
 
       appliedStreams = this.streamPatch.finish();
@@ -489,23 +506,7 @@ export default class DOMPatch {
       // Wait for all portal patches before discarding parked nodes. A portal can
       // reuse a node or add its ID to `deferredIDs` if its destination is locked.
       this.discardParked();
-
-      // check for any teleported elements that are not in the view any more
-      // and remove them
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
-          }
-        }
-      });
+      this.syncPortals().forEach((el) => this.trackAfterDiscarded(el));
     });
 
     // Report deferred roots and stream items so Rendered emits them in full next
@@ -605,7 +606,22 @@ export default class DOMPatch {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
 
+  // A portal target can disappear while its source is still on the page.
+  // Detach the wrapper before walking the discarded subtree.
+  private parkPortals(el: Element) {
+    if (!this.view.portals.size || !el.firstElementChild) return;
+    DOM.all(el, `[${PHX_TELEPORTED_REF}="${this.view.id}"]`, (wrapper) =>
+      this.view.parked.appendChild(wrapper),
+    );
+  }
+
   private onNodeDiscarded(el) {
+    // Morphdom reports a replaced component root before detaching it.
+    if (
+      el instanceof Element &&
+      (!el.parentNode || el === this.targetContainer)
+    )
+      this.parkPortals(el);
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
@@ -636,13 +652,17 @@ export default class DOMPatch {
     if (pendingRemoves.length > 0) {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
+          this.parkPortals(el);
           const child = DOM.firstPhxChild(el);
           if (child) {
             liveSocket.destroyViewByEl(child);
           }
           el.remove();
         });
-        this.trackAfterTransitionsDiscarded(pendingRemoves);
+        this.trackAfterTransitionsDiscarded([
+          ...pendingRemoves,
+          ...this.syncPortals(),
+        ]);
       });
     }
   }
@@ -667,12 +687,9 @@ export default class DOMPatch {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
 
-  // Record the IDs and magic IDs of content that the lock prevented us from
-  // patching. Rendered uses these IDs to retry skipped updates. We also use them
-  // to preserve nodes moved into the locked subtree and to keep pending stream
-  // changes.
-  private deferLocked(fromEl: Element, toEl: Element) {
-    this.view.markDeferred(fromEl, this.targetCID);
+  // A lock or a missing portal target blocked the update. Keep the affected
+  // roots, nodes moving into the subtree and pending stream changes for retry.
+  private deferContent(fromEl: Element, toEl: Element) {
     // Find everything around the locked element that must render again after the
     // lock clears.
     //
@@ -730,13 +747,16 @@ export default class DOMPatch {
     visit(toEl);
   }
 
-  // Before morphdom removes a node, check whether the server moved it into a
-  // locked subtree. Park it to preserve its state, hooks and locks until we can
-  // insert it at its destination. Return true only if we parked the node itself.
-  private park(el: Element): boolean {
-    if (this.deferredIDs.size === 0) return false;
+  // Keep nodes moving into a locked subtree or a portal that patches later.
+  // Return true only if we parked the node itself.
+  private park(
+    el: Element,
+    portalComponents?: Map<string, HTMLTemplateElement>,
+  ): boolean {
+    if (this.deferredIDs.size === 0 && !portalComponents?.size) return false;
     const isDeferred = (el: Element) =>
-      this.deferredIDs.has(el.id || el.getAttribute(PHX_MAGIC_ID) || "");
+      this.deferredIDs.has(el.id || el.getAttribute(PHX_MAGIC_ID) || "") ||
+      portalComponents?.has(el.getAttribute(PHX_MAGIC_ID) || "");
     const { parked } = this.view;
     if (isDeferred(el)) {
       parked.appendChild(el);
@@ -755,6 +775,7 @@ export default class DOMPatch {
     // A component patch only sees locks within that component.
     if (this.targetCID !== null) return;
     Array.from(this.view.parked.children).forEach((el) => {
+      if (el.hasAttribute(PHX_TELEPORTED_SRC)) return;
       if (!this.park(el)) {
         el.remove();
         this.onNodeDiscarded(el);
@@ -762,68 +783,123 @@ export default class DOMPatch {
     });
   }
 
-  private teleport(el, morph) {
-    const targetSelector = el.getAttribute(PHX_PORTAL);
-    const portalContainer = document.querySelector(targetSelector);
-    if (!portalContainer) {
-      throw new Error(
-        "portal target with selector " + targetSelector + " not found",
+  // When moving between portals, the destination may patch first. Park the
+  // component before either portal patches. Only a source that is changing
+  // or disappearing can lose a component.
+  private parkPortalComponents(
+    pending: Map<HTMLTemplateElement, HTMLTemplateElement>,
+    destinations: Map<string, HTMLTemplateElement>,
+  ) {
+    if (!destinations.size) return;
+    this.view.portals.forEach(({ source, wrapper }) => {
+      if (source.isConnected && (pending.size === 1 || !pending.has(source)))
+        return;
+      DOM.all(wrapper, `[${PHX_COMPONENT}]`, (el) => {
+        const dest = destinations.get(el.getAttribute(PHX_MAGIC_ID)!);
+        if (dest && dest !== source) this.view.parked.appendChild(el);
+      });
+    });
+  }
+
+  private findInPortals(el: Element): Element | null {
+    if (!this.view.portals.size) return null;
+    if (!this.portalRoots) {
+      const roots = (this.portalRoots = new Map<string, Element>());
+      this.view.portals.forEach(({ wrapper }) =>
+        DOM.all(wrapper, `[${PHX_MAGIC_ID}]`, (root) =>
+          roots.set(root.getAttribute(PHX_MAGIC_ID)!, root),
+        ),
       );
     }
-    // phx-portal templates must have a single root element, so we assume this to be
-    // the case here
-    const toTeleport = el.content.firstElementChild;
-    // the PHX_SKIP optimization can also apply inside of the <template> elements
-    if (this.skipCIDSibling(toTeleport)) {
-      return;
-    }
+    const existing = this.portalRoots.get(el.getAttribute(PHX_MAGIC_ID) || "");
+    return existing?.closest(`[${PHX_TELEPORTED_REF}]`) &&
+      !existing.contains(el)
+      ? existing
+      : null;
+  }
+
+  // The portal source can be skipped entirely when only the target changes.
+  // Restore the original wrapper if its target is back, and discard it only
+  // when its source is gone.
+  private syncPortals(): Element[] {
+    const { portals, parked } = this.view;
+    const removed: Element[] = [];
+    portals.forEach(({ source, wrapper }, id) => {
+      if (!source.isConnected && !parked.contains(source)) {
+        portals.delete(id);
+        wrapper.remove();
+        this.parkPortals(wrapper);
+        [wrapper, ...DOM.all(wrapper, "*")].forEach((el) => {
+          if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+            this.liveSocket.destroyViewByEl(el);
+          }
+        });
+        removed.push(wrapper);
+      }
+    });
+    this.restorePortals();
+    return removed;
+  }
+
+  // Move wrappers to their target, or park them while it is missing.
+  private restorePortals() {
+    const { portals, parked } = this.view;
+    portals.forEach(({ source, wrapper, target }) => {
+      if (wrapper.isConnected) return;
+      if (!source.isConnected && !parked.contains(source)) return;
+      const container = document.querySelector(target) || parked;
+      if (wrapper.parentElement !== container) container.appendChild(wrapper);
+    });
+  }
+
+  private teleport(
+    source: HTMLTemplateElement,
+    template: HTMLTemplateElement,
+    morph,
+  ) {
+    // A portal has a single wrapper with a stable ID.
+    const toTeleport = template.content.firstElementChild;
     if (!toTeleport?.id) {
       throw new Error(
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const existing = document.getElementById(toTeleport.id);
-    let portalTarget;
-    if (existing) {
-      // check if the element needs to be moved to another target
-      if (!portalContainer.contains(existing)) {
-        portalContainer.appendChild(existing);
+    const { portals, parked } = this.view;
+    const previous = portals.get(toTeleport.id);
+    const target = template.getAttribute(PHX_PORTAL)!;
+    const container = document.querySelector(target);
+    if (!container) {
+      // An existing target can disappear temporarily. Still report a missing
+      // target on the first render or when the selector changes.
+      if (previous?.target === target && previous.source === source) {
+        this.deferContent(source, template);
+        return;
       }
-      // we already teleported in a previous patch
-      portalTarget = existing;
-    } else {
-      // create empty target and morph it recursively
-      portalTarget = document.createElementNS(
-        toTeleport.namespaceURI,
-        toTeleport.localName,
-      );
-      portalContainer.appendChild(portalTarget);
+      throw new Error("portal target with selector " + target + " not found");
     }
-    // mark the target as teleported;
-    // to prevent unnecessary attribute modifications, we set the attribute
-    // on the source and remove it after morphing (we could also just keep it)
-    // otherwise morphdom would remove it, as the ref is not present in the source
-    // and we'd need to set it back after each morph
-    toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
-    toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
-    // We need to clone the element, because in some cases morphdom might
-    // morph the same element multiple times and morphdom modifies the source
-    // element.
-    // Attach parked nodes to each portal target in turn. morphdom can only match
+    if (this.skipCIDSibling(toTeleport)) return;
+
+    const existing =
+      document.getElementById(toTeleport.id) || previous?.wrapper;
+    const wrapper =
+      existing ||
+      document.createElementNS(toTeleport.namespaceURI, toTeleport.localName);
+    if (!container.contains(wrapper)) container.appendChild(wrapper);
+
+    // Morph a copy so the template can be used again.
+    const content = toTeleport.cloneNode(true) as Element;
+    content.setAttribute(PHX_TELEPORTED_REF, this.view.id);
+    content.setAttribute(PHX_TELEPORTED_SRC, source.id);
+
+    // Attach parked nodes to each portal in turn. Morphdom can only match
     // keys within the subtree it is patching.
-    const { parked } = this.view;
-    if (parked.hasChildNodes()) portalTarget.appendChild(parked);
+    if (parked.hasChildNodes()) wrapper.appendChild(parked);
     try {
-      morph(portalTarget, toTeleport.cloneNode(true), false);
+      const updated = morph(wrapper, content, false);
+      portals.set(toTeleport.id, { source, target, wrapper: updated });
     } finally {
       parked.remove();
     }
-    toTeleport.removeAttribute(PHX_TELEPORTED_REF);
-    toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
-    // store a reference to the teleported element in the view
-    // to cleanup when the view is destroyed, in case the portal target
-    // is outside the view itself
-    this.view.pushPortalElementId(toTeleport.id);
   }
 
   private handleRuntimeHook(el: HTMLScriptElement, source: string) {

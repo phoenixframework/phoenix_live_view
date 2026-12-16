@@ -99,8 +99,8 @@ import { logError } from "./diagnostics";
 //
 // The flag belongs to the rendered root. Replacing a subtree or releasing a
 // stream entry drops its flags with it, even when morphdom reuses the element.
-// This assumes a portal target stays mounted while its source exists. Removing
-// the target alone can leave the portal's roots marked as applied.
+// DOMPatch keeps a portal's content while its target is absent so unchanged
+// roots can still be skipped when the target returns.
 //
 // For example, root m1 contains a counter and a button. The user clicked the
 // button, so the button is locked.
