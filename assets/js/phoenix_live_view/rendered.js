@@ -748,13 +748,49 @@ export default class Rendered {
     return local;
   }
 
-  comprehensionToBuffer(rendered, templates, output) {
+  // A diff that only inserts plain rows in a still blocked list cannot
+  // change any visible content. Store its operations without rendering all
+  // the previous inserts again. Structural changes, nested templates and
+  // debug buffers still take the regular patch path.
+  queueBlockedInserts(diff) {
+    if (!this.streams.size || this.bufferClass() !== RenderingBuffer)
+      return false;
+    let node = this.rendered;
+    while (isObject(diff) && !diff[STREAM]) {
+      const keys = Object.keys(diff);
+      if (keys.length !== 1 || !/^\d+$/.test(keys[0])) return false;
+      node = node[keys[0]];
+      diff = diff[keys[0]];
+    }
+    if (!diff?.[STREAM] || !diff[KEYED] || Object.keys(diff).length !== 2)
+      return false;
+    const [ref, inserts, deletes, reset] = diff[STREAM];
+    if (
+      node.sourceRef !== ref ||
+      !this.streams.get(node.streamRef)?.blocked ||
+      deletes.length ||
+      reset ||
+      !inserts.length ||
+      inserts.length !== node[KEYED][KEYED_COUNT]
+    )
+      return false;
+    for (let i = 0; i < inserts.length; i++) {
+      if (
+        Object.values(node[KEYED][i]).some((value) => typeof value !== "string")
+      )
+        return false;
+    }
+    this.takeEntries(node, null, { cid: null });
+    return true;
+  }
+
+  takeEntries(rendered, templates, output) {
     const keyedTemplates = templates || rendered[TEMPLATES];
     const statics = this.templateStatic(rendered[STATIC], templates);
     rendered[STATIC] = statics;
     delete rendered[TEMPLATES];
 
-    let entries = Array.from(
+    const entries = Array.from(
       { length: rendered[KEYED][KEYED_COUNT] },
       (_, i) => ({
         item: rendered[KEYED][i],
@@ -790,6 +826,11 @@ export default class Rendered {
       }
       delete rendered[STREAM];
     }
+    return entries;
+  }
+
+  comprehensionToBuffer(rendered, templates, output) {
+    let entries = this.takeEntries(rendered, templates, output);
     const stream = this.streams.get(rendered.streamRef);
     if (stream) {
       // Increment emitCount so enclosing roots include this update.

@@ -1078,7 +1078,14 @@ export default class View {
         patchAll();
         if (this.patchUnappliedComponents()) phxChildrenAdded = true;
       }
-    } else if (!isEmpty(diff)) {
+    } else if (
+      !isEmpty(diff) &&
+      !(
+        hadDeferred &&
+        !this.parked.hasChildNodes() &&
+        this.rendered!.queueBlockedInserts(diff)
+      )
+    ) {
       patchAll();
       if (targetReturned() && this.patchUnappliedComponents()) {
         phxChildrenAdded = true;

@@ -118,6 +118,41 @@ describe("streams", () => {
     },
   );
 
+  test("queue plain inserts until the locked list can be patched", () => {
+    update({
+      0: list("items", "0", [["a"]]),
+      1: "old",
+      s: ["", "<p>", "</p>"],
+    });
+    const ref = view.ref;
+    view.putRef([{ el: find("#items"), lock: true }], "event", "click");
+    const render = jest.spyOn(view, "renderContainer");
+    const insert = (id: string) => ({ 0: stream("0", [[id, -1, -3]]) });
+    for (const id of ["b", "c", "d", "e"]) update({ 0: insert(id) });
+    expect(render).toHaveBeenCalledTimes(1);
+    // A mixed diff must patch the visible content immediately.
+    update({ 0: insert("f"), 1: "new" });
+    expect(find("p").textContent).toBe("new");
+    expect(ids("#items")).toBe("a");
+    update({ 0: insert("g") });
+    view.undoRefs(ref, "event");
+    expect(ids("#items")).toBe("e f g");
+    expect(view.rendered.streams.size).toBe(0);
+    update({ 0: insert("h") });
+    expect(ids("#items")).toBe("f g h");
+  });
+
+  test("a locked item does not postpone inserts in its list", () => {
+    update(list("items", "0", [["a"]]));
+    const ref = view.ref;
+    view.putRef([{ el: find("#a"), lock: true }], "event", "click");
+    update({ 0: stream("0", [["a"]]) });
+    update({ 0: stream("0", [["b"]]) });
+    expect(ids("#items")).toBe("a b");
+    view.undoRefs(ref, "event");
+    expect(ids("#items")).toBe("a b");
+  });
+
   // Moving an item while morphdom adds its siblings caused an endless loop.
   test("add items at a positive index together with their container", () => {
     update({ 0: "", s: ["", ""] });
