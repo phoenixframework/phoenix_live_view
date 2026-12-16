@@ -10,7 +10,7 @@ describe("destroying components", () => {
   let view: any;
   let pushes: Push[];
 
-  const COMPONENT = { 0: "item", s: ['<div id="item">', "</div>"], r: 1 };
+  const item = () => ({ 0: "item", s: ['<div id="item">', "</div>"], r: 1 });
   const update = (diff: object) => view.update(diff, []);
   const show = (component?: object) =>
     update({ 0: 1, ...(component ? { c: { 1: component } } : {}) });
@@ -36,7 +36,7 @@ describe("destroying components", () => {
           pushes.push({ event, cids: payload.cids, reply });
         });
       });
-    update({ 0: 1, 1: "0", c: { 1: COMPONENT }, s: ["", "<p>", "</p>"] });
+    update({ 0: 1, 1: "0", c: { 1: item() }, s: ["", "<p>", "</p>"] });
   });
 
   afterEach(() => {
@@ -81,7 +81,7 @@ describe("destroying components", () => {
     ]);
     await reply(pushes[0]);
     // the reply to "show": the server rendered the component in full
-    show(COMPONENT);
+    show(item());
     await reply(pushes[1]);
     expect(sent()).toHaveLength(2);
     expect(document.getElementById("item")).not.toBeNull();
@@ -98,6 +98,70 @@ describe("destroying components", () => {
     expect(sent()).toHaveLength(2);
     await reply(pushes[1]);
     expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
+  });
+
+  // While a lock defers updates, the view renders a component diff for a
+  // component without an element. The render clears the report, and the view
+  // reports the component again.
+  test("destroys a component that rendered without an element after the report", async () => {
+    update({
+      0: 1,
+      1: "0",
+      2: "0",
+      c: { 1: item() },
+      s: ["", "<p>", '</p><button id="lock">', "</button>"],
+    });
+    const lock = document.getElementById("lock")!;
+    view.putRef([{ el: lock, lock: true, loading: true }], "event", "click");
+    update({ 2: "1" });
+    hide();
+    expect(sent()).toEqual([["cids_will_destroy", [1]]]);
+    update({ c: { 1: { 0: "new" } } });
+    expect(sent()).toEqual([
+      ["cids_will_destroy", [1]],
+      ["cids_will_destroy", [1]],
+    ]);
+    await reply(pushes[0]);
+    expect(sent()).toHaveLength(2);
+    await reply(pushes[1]);
+    expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
+  });
+
+  // The server handles the messages below in this order:
+  //
+  //     send_update to the parent   renders the child in full, as it was marked
+  //     cids_will_destroy [2]       marks the child again
+  //
+  // The parent is not on the page, so the client never renders the child. The
+  // full render must not discard the pending report, otherwise the client never
+  // sends cids_destroyed and the server keeps the child.
+  test("destroys a component that the server rendered in full before the reply", async () => {
+    update({
+      0: 1,
+      1: "0",
+      c: {
+        1: { 0: 2, s: ['<div id="parent">', "</div>"], r: 1 },
+        2: item(),
+      },
+      s: ["", '<button id="lock">', "</button>"],
+    });
+    const lock = document.getElementById("lock")!;
+    const { ref } = view;
+    view.putRef([{ el: lock, lock: true, loading: true }], "event", "click");
+    update({ 1: "1" });
+    hide();
+    // The render for the deferred update clears the report of the child.
+    update({ c: { 2: { 0: "new" } } });
+    expect(sent()).toEqual([
+      ["cids_will_destroy", [2, 1]],
+      ["cids_will_destroy", [2]],
+    ]);
+    await reply(pushes[0]);
+    expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
+    view.undoRefs(ref, "event");
+    update({ c: { 1: { 0: 2 }, 2: item() } });
+    await reply(pushes[1]);
+    expect(sent()[3]).toEqual(["cids_destroyed", [2]]);
   });
 
   // The server shows the component again before it handles cids_will_destroy.
@@ -132,7 +196,7 @@ describe("destroying components", () => {
       ["without a component diff", {}],
       ["with an empty component diff", { c: { 1: {} } }],
     ])("by the LiveView, %s", async (_label, componentDiff) => {
-      update({ 0: conditional(1), 1: "0", c: { 1: COMPONENT }, s: WRAPPER });
+      update({ 0: conditional(1), 1: "0", c: { 1: item() }, s: WRAPPER });
       hide();
       const ref = lock();
       update({ 0: conditional(1), ...componentDiff });
@@ -153,7 +217,7 @@ describe("destroying components", () => {
             s: ["<section>", "</section>"],
             r: 1,
           },
-          2: COMPONENT,
+          2: item(),
         },
         s: WRAPPER,
       });
@@ -163,13 +227,12 @@ describe("destroying components", () => {
       await expectKept(ref);
     });
 
-    // The clone of the outer element holds the inner element, which gets a
-    // clone of its own.
+    // An element inside of the locked element is locked as well.
     test("inside nested locks", async () => {
       update({
         0: conditional(1),
         1: "0",
-        c: { 1: COMPONENT },
+        c: { 1: item() },
         s: ['<div id="wrapper"><div id="inner">', "</div></div><p>", "</p>"],
       });
       hide();

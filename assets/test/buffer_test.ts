@@ -281,7 +281,10 @@ describe("ReportingBuffer", () => {
 
     // Opens entry `index` of a comprehension at the root of the buffer and
     // reports whether its first dynamic was touched.
-    const entryChanged = (buffer: RecordingBuffer, index: number): boolean => {
+    const entryChanged = (
+      buffer: RecordingBuffer,
+      index: number | null,
+    ): boolean => {
       buffer.beginKeyedEntry(index);
       enterExit(buffer, { 0: "a" }, 0);
       buffer.endKeyedEntry();
@@ -318,6 +321,14 @@ describe("ReportingBuffer", () => {
     test("treats every entry of a restatic'd comprehension as new", () => {
       const buffer = recording({ [STATIC]: ["<li>", "</li>"], [KEYED]: {} });
       expect(entryChanged(buffer, 0)).toBe(true);
+    });
+
+    test("reports no change for an entry that is not in the diff", () => {
+      const buffer = recording(comprehension({ 0: { 0: "new" } }));
+      expect([entryChanged(buffer, null), entryChanged(buffer, 0)]).toEqual([
+        false,
+        true,
+      ]);
     });
 
     test("leaves the surrounding cursor intact", () => {

@@ -46,7 +46,17 @@ export default class ElementRef {
 
   // public
 
-  maybeUndo(ref, phxEvent, eachCloneCallback) {
+  /**
+   * Clear any lock and loading state resolved by `ref`. Return callbacks that
+   * dispatch `phx:undo-lock` and `phx:undo-loading`.
+   *
+   * Clear all locks before applying the reply and deferred updates so the patch
+   * can update every affected element. Run the callbacks after the patch so
+   * listeners see the latest DOM. For example, uploads read input attributes on
+   * `phx:undo-lock`.
+   */
+  maybeUndo(ref, phxEvent): Array<() => void> {
+    const events: Array<() => void> = [];
     if (!this.isWithin(ref)) {
       // we cannot undo the lock / loading now, as there is a newer one already set;
       // we need to store the original ref we tried to send the undo event later
@@ -54,14 +64,13 @@ export default class ElementRef {
         pendingRefs.push(ref);
         return pendingRefs;
       });
-      return;
+      return events;
     }
 
-    // undo locks and apply clones
-    this.undoLocks(ref, phxEvent, eachCloneCallback);
+    this.undoLocks(ref, phxEvent, events);
 
     // undo loading states
-    this.undoLoading(ref, phxEvent);
+    this.undoLoading(ref, phxEvent, events);
 
     // ensure undo events are fired for pending refs that
     // are resolved by the current ref, otherwise we'd leak event listeners
@@ -73,14 +82,10 @@ export default class ElementRef {
           cancelable: false,
         };
         if (this.loadingRef && this.loadingRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-loading:${pendingRef}`, opts),
-          );
+          this.queueEvent(events, `phx:undo-loading:${pendingRef}`, opts);
         }
         if (this.lockRef && this.lockRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-lock:${pendingRef}`, opts),
-          );
+          this.queueEvent(events, `phx:undo-lock:${pendingRef}`, opts);
         }
         return pendingRef > ref;
       });
@@ -90,6 +95,7 @@ export default class ElementRef {
     if (this.isFullyResolvedBy(ref)) {
       this.el.removeAttribute(PHX_REF_SRC);
     }
+    return events;
   }
 
   // private
@@ -103,22 +109,15 @@ export default class ElementRef {
     );
   }
 
-  // Check for cloned PHX_REF_LOCK element that has been morphed behind
-  // the scenes while this element was locked in the DOM.
-  // When we apply the cloned tree to the active DOM element, we must
-  //
-  //   1. execute pending mounted hooks for nodes now in the DOM
-  //   2. undo any ref inside the cloned tree that has since been ack'd
-  private undoLocks(ref, phxEvent, eachCloneCallback) {
+  private queueEvent(events: Array<() => void>, name: string, opts) {
+    events.push(() => this.el.dispatchEvent(new CustomEvent(name, opts)));
+  }
+
+  private undoLocks(ref, phxEvent, events) {
     if (!this.isLockUndoneBy(ref)) {
       return;
     }
 
-    const clonedTree = DOM.private(this.el, PHX_REF_LOCK);
-    if (clonedTree) {
-      eachCloneCallback(clonedTree);
-      DOM.deletePrivate(this.el, PHX_REF_LOCK);
-    }
     this.el.removeAttribute(PHX_REF_LOCK);
 
     const opts = {
@@ -126,12 +125,10 @@ export default class ElementRef {
       bubbles: true,
       cancelable: false,
     };
-    this.el.dispatchEvent(
-      new CustomEvent(`phx:undo-lock:${this.lockRef}`, opts),
-    );
+    this.queueEvent(events, `phx:undo-lock:${this.lockRef}`, opts);
   }
 
-  private undoLoading(ref, phxEvent) {
+  private undoLoading(ref, phxEvent, events) {
     if (!this.isLoadingUndoneBy(ref)) {
       if (
         this.canUndoLoading(ref) &&
@@ -167,9 +164,7 @@ export default class ElementRef {
         bubbles: true,
         cancelable: false,
       };
-      this.el.dispatchEvent(
-        new CustomEvent(`phx:undo-loading:${this.loadingRef}`, opts),
-      );
+      this.queueEvent(events, `phx:undo-loading:${this.loadingRef}`, opts);
     }
 
     // remove classes
@@ -184,8 +179,7 @@ export default class ElementRef {
     return this.loadingRef === null ? false : this.loadingRef <= ref;
   }
 
-  /** @internal */
-  isLockUndoneBy(ref) {
+  private isLockUndoneBy(ref) {
     return this.lockRef === null ? false : this.lockRef <= ref;
   }
 

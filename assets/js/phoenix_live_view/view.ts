@@ -68,6 +68,7 @@ import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
 import Rendered from "./rendered";
+import type { Stream } from "./stream";
 import { ViewHook } from "./view_hook";
 import JS from "./js";
 
@@ -99,13 +100,28 @@ export default class View {
   el: Element;
   isDead: boolean;
   root: View;
-  portalElementIds: Set<string>;
+  // Keep the wrapper even when its target leaves the document.
+  readonly portals = new Map<
+    string,
+    {
+      source: HTMLTemplateElement;
+      target: string;
+      wrapper: Element;
+    }
+  >();
   private channel: Channel;
   private rendered: Rendered | null;
   private flash: string | null;
   private parent: View | null;
   private ref: number;
   private lastAckRef: number | null;
+  // Keep nodes here while their destination is locked or a portal target
+  // is missing. Reusing the original nodes preserves hooks, input state and locks.
+  readonly parked = document.createElement("div");
+  // Each lock can block a component patch or a full view patch (null).
+  private deferred = new Map<Element, number | null>();
+  // Request a patch when a lock clears.
+  private needsPatch = false;
   private childJoins: number;
   private loaderTimer: ReturnType<typeof setTimeout> | null;
   private disconnectedTimer: ReturnType<typeof setTimeout> | null;
@@ -125,8 +141,6 @@ export default class View {
   private pendingForms: Set<string>;
   private formsForRecovery: Record<string, HTMLFormElement>;
   private activeUploaders: Set<LiveUploader>;
-  // The latest cids_will_destroy message for each component that waits for a reply.
-  private destroyReports: Map<number, symbol>;
 
   constructor(
     el: Element,
@@ -182,7 +196,6 @@ export default class View {
     this.pendingDiffs = [];
     this.pendingForms = new Set();
     this.activeUploaders = new Set();
-    this.destroyReports = new Map();
     this.redirect = false;
     this.href = null;
     this.joinCount = this.parent ? this.parent.joinCount - 1 : 0;
@@ -214,7 +227,6 @@ export default class View {
         flash: this.flash ?? undefined,
       };
     });
-    this.portalElementIds = new Set();
   }
 
   setHref(href) {
@@ -510,8 +522,14 @@ export default class View {
         diff,
         () => this.liveSocket.RenderingBuffer,
       );
-      const [html, streams] = this.renderContainer(null, "join");
+      const [html, streams] = this.renderContainer("join");
       this.dropPendingRefs();
+      if (this.parked.hasChildNodes()) {
+        this.afterElementsRemoved(Array.from(this.parked.children), false);
+        this.parked.replaceChildren();
+      }
+      this.deferred.clear();
+      this.needsPatch = false;
       this.joinCount++;
       this.joinAttempts = 0;
 
@@ -522,7 +540,7 @@ export default class View {
   }
 
   dropPendingRefs() {
-    DOM.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
+    this.liveSocket.elementsWithRef(this.refSrc()).forEach((el) => {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
@@ -792,6 +810,9 @@ export default class View {
           destroyedCIDs.indexOf(cid) === -1 &&
           el.getAttribute(PHX_VIEW_REF) === this.id
         ) {
+          if (!el.isConnected && !this.parked.contains(el)) {
+            this.rendered!.resetRender(cid);
+          }
           destroyedCIDs.push(cid);
         }
       });
@@ -987,18 +1008,60 @@ export default class View {
     }
 
     this.rendered!.mergeDiff(diff);
+    const { needsPatch, hasDeferred: hadDeferred } = this;
+    this.needsPatch = false;
     let phxChildrenAdded = false;
+    const patchAll = (retry?: Set<Element>) => {
+      this.liveSocket.time("full patch complete", () => {
+        if (this.renderAndPatch(null, retry)) phxChildrenAdded = true;
+      });
+    };
 
-    // When the diff only contains component diffs, then walk components
-    // and patch only the parent component containers found in the diff.
-    // Otherwise, patch entire LV container.
-    if (this.rendered!.isComponentOnlyDiff(diff)) {
+    const missingTargets = this.missingPortalTargets();
+    const targetReturned = () =>
+      missingTargets.some((target) => document.querySelector(target));
+    if (needsPatch || targetReturned()) {
+      // Apply deferred updates when a lock clears, even on an empty reply.
+      // When only a component patch was blocked, an empty reply can retry
+      // that component directly. Otherwise let the full patch rediscover
+      // outstanding locks, including those in previously streamed components.
+      const [cid] = this.deferred.values();
+      const retryComponent =
+        this.deferred.size === 1 &&
+        cid != null &&
+        isEmpty(diff) &&
+        !this.parked.hasChildNodes() &&
+        DOM.findComponent(this.id, cid);
+      // An empty reply contains no new work outside the deferred subtrees.
+      // Include locks that are still held so the patch can defer them again.
+      const retry =
+        needsPatch &&
+        isEmpty(diff) &&
+        !this.parked.hasChildNodes() &&
+        this.deferred.size
+          ? new Set(this.deferred.keys())
+          : undefined;
+      this.deferred.clear();
+      if (retryComponent) {
+        phxChildrenAdded = this.patchComponent(cid, retry);
+      } else {
+        patchAll(retry);
+        if (this.patchUnappliedComponents(retry)) phxChildrenAdded = true;
+      }
+    } else if (this.rendered!.isComponentOnlyDiff(diff)) {
+      // When the diff only contains component diffs, then walk components
+      // and patch only the parent component containers found in the diff.
+      // Otherwise, patch entire LV container.
       this.liveSocket.time("component patch complete", () => {
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
-          this.rendered!.componentCIDs(diff),
-        );
-        parentCids.forEach((parentCID) => {
+        const cids = this.rendered!.componentCIDs(diff);
+        // Deferred components may have no DOM element to patch yet. Render them
+        // now to store their stream changes.
+        if (this.hasDeferred) {
+          cids
+            .filter((cid) => !DOM.findComponent(this.id, cid))
+            .forEach((cid) => this.deferComponent(cid));
+        }
+        DOM.findExistingParentCIDs(this.id, cids).forEach((parentCID) => {
           if (
             this.componentPatch(
               this.rendered!.getComponent(diff, parentCID),
@@ -1009,12 +1072,35 @@ export default class View {
           }
         });
       });
-    } else if (!isEmpty(diff)) {
-      this.liveSocket.time("full patch complete", () => {
-        const [html, streams] = this.renderContainer(diff, "update");
-        const patch = new DOMPatch(this, this.el, html, streams, null);
-        phxChildrenAdded = this.performPatch(patch, true);
-      });
+      // A component patch can bring back the target of a portal whose source is
+      // elsewhere. Apply the changes that the portal missed.
+      if (targetReturned()) {
+        patchAll();
+        if (this.patchUnappliedComponents()) phxChildrenAdded = true;
+      }
+    } else if (
+      !isEmpty(diff) &&
+      !(
+        hadDeferred &&
+        !this.parked.hasChildNodes() &&
+        this.rendered!.queueBlockedInserts(diff)
+      )
+    ) {
+      patchAll();
+      if (targetReturned() && this.patchUnappliedComponents()) {
+        phxChildrenAdded = true;
+      }
+    }
+    // A patch may have discarded a lock without a reply.
+    this.deferred.forEach((_, lock) => {
+      if (!lock.isConnected && !this.parked.contains(lock)) {
+        this.deferred.delete(lock);
+      }
+    });
+    // Check the previous state too. A patch can remove a locked subtree before its
+    // deferred components ever reach the DOM.
+    if (needsPatch || hadDeferred || this.hasDeferred) {
+      this.maybePushComponentsDestroyed(this.rendered!.allCIDs(), true);
     }
 
     this.liveSocket.dispatchEvents(events);
@@ -1025,23 +1111,146 @@ export default class View {
     return true;
   }
 
-  renderContainer(diff, kind) {
+  renderContainer(kind) {
     return this.liveSocket.time(`toString diff (${kind})`, () => {
       const tag = this.el.tagName;
-      // Don't skip any component in the diff nor any marked as pruned
-      // (as they may have been added back)
-      const cids = diff ? this.rendered!.componentCIDs(diff) : null;
-      const { buffer: html, streams } = this.rendered!.toString(cids);
+      const { buffer: html, streams } = this.rendered!.toString();
       return [`<${tag}>${html}</${tag}>`, streams];
     });
   }
 
   componentPatch(diff, cid) {
     if (isEmpty(diff)) return false;
-    const { buffer: html, streams } = this.rendered!.componentToString(cid);
-    const patch = new DOMPatch(this, this.el, html, streams, cid);
-    const childrenAdded = this.performPatch(patch, true);
+    return this.patchComponent(cid);
+  }
+
+  /**
+   * Patch the components on the page that a full render did not bring up to
+   * date. The rendered tree drops stream items once they are on the page, so a
+   * full render does not reach the components inside. Their deferred updates,
+   * their pending stream changes and the changes from the latest diff still need a
+   * patch.
+   */
+  private patchUnappliedComponents(retry?: Set<Element>): boolean {
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    let childrenAdded = false;
+    // Visit parents first and recheck each child. A parent patch can remove
+    // or update it, but won't reach it through an acknowledged stream item.
+    DOM.all(document, selector).forEach((el) => {
+      const cid = this.componentID(el);
+      if (!el.isConnected || cid === null || this.rendered!.isApplied(cid))
+        return;
+      if (this.patchComponent(cid, retry)) childrenAdded = true;
+    });
     return childrenAdded;
+  }
+
+  private patchComponent(cid, retry?: Set<Element>) {
+    const lock = this.closestLock(DOM.getComponent(this.id, cid).parentElement);
+    if (lock) {
+      this.markDeferred(lock, cid);
+      this.deferComponent(cid);
+      return false;
+    }
+    return this.renderAndPatch(cid, retry);
+  }
+
+  /** Render and patch one component, or the whole view if `cid` is null. */
+  private renderAndPatch(cid: number | null, retry?: Set<Element>): boolean {
+    const perform = () => {
+      let html, streams;
+      if (cid === null) {
+        [html, streams] = this.renderContainer("update");
+      } else {
+        ({ buffer: html, streams } = this.rendered!.componentToString(cid));
+      }
+      const patch = new DOMPatch(this, this.el, html, streams, cid, retry);
+      return { patch, childrenAdded: this.performPatch(patch, true) };
+    };
+    const { patch, childrenAdded } = perform();
+    if (patch.missingRoots.size === 0) return childrenAdded;
+    // The patch skipped roots that it could not find. Render them in full. They
+    // can be inside of a component that this render does not reach.
+    this.rendered!.resetMissing(patch.missingRoots);
+    const results = [
+      perform().childrenAdded,
+      this.patchUnappliedComponents(retry),
+    ];
+    return childrenAdded || results.includes(true);
+  }
+
+  // Render without patching to store the component's stream changes before the next
+  // diff overwrites them.
+  private deferComponent(cid) {
+    this.rendered!.componentToString(cid);
+    this.rendered!.discard();
+  }
+
+  /** Return the nearest lock if it belongs to this view. */
+  private closestLock(el: Element | null): Element | null {
+    const lock = el && el.closest(`[${PHX_REF_LOCK}]`);
+    if (lock) return this.ownsElement(lock) ? lock : null;
+    // Follow the portal back to its template to check for enclosing locks.
+    const teleported = el && el.closest(`[${PHX_TELEPORTED_SRC}]`);
+    return teleported
+      ? this.closestLock(
+          document.getElementById(teleported.getAttribute(PHX_TELEPORTED_SRC)!),
+        )
+      : null;
+  }
+
+  // A client-moved row may be in a skipped subtree. Register the lock
+  // even when morphdom didn't visit it, so its reply retries the deletion.
+  deferIfFrozen(el: Element): boolean {
+    if (this.parked.contains(el)) return true;
+    const lock = this.closestLock(el);
+    if (!lock) return false;
+    this.markDeferred(lock, null);
+    return true;
+  }
+
+  // The targets of portals whose content is parked until the target returns.
+  private missingPortalTargets(): string[] {
+    if (!this.portals.size || !this.parked.hasChildNodes()) return [];
+    const targets = new Set<string>();
+    this.portals.forEach(({ wrapper, target }) => {
+      if (this.parked.contains(wrapper)) targets.add(target);
+    });
+    return [...targets];
+  }
+
+  private get hasDeferred() {
+    return (
+      this.deferred.size > 0 ||
+      (this.portals.size > 0 && this.parked.hasChildNodes())
+    );
+  }
+
+  /** Record which view or component needs a patch when this lock clears. */
+  markDeferred(lock: Element, cid: number | null) {
+    const previous = this.deferred.get(lock);
+    this.deferred.set(
+      lock,
+      previous === undefined || previous === cid ? cid : null,
+    );
+    // Another view may release the lock.
+    DOM.putPrivate(lock, PHX_REF_LOCK, this);
+  }
+
+  /**
+   * After each patch, DOMPatch reports the IDs and magic IDs of deferred content,
+   * the streams whose operations it applied, and the IDs of the stream items whose
+   * content a lock blocked.
+   */
+  acknowledgePatch(
+    deferredIDs: Set<string>,
+    streams: Stream[],
+    deferredItems: Set<string>,
+  ) {
+    this.rendered?.acknowledge(deferredIDs);
+    streams.forEach(({ ref }) =>
+      this.rendered?.acknowledgeStream(ref, deferredItems),
+    );
   }
 
   getHook(el) {
@@ -1544,10 +1753,12 @@ export default class View {
           if (resp.diff) {
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
+                const update = () => this.update(diff, events);
                 if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
+                  this.undoRefs(ref, payload.event, null, update);
+                } else {
+                  update();
                 }
-                this.update(diff, events);
                 finish(reply);
               });
             });
@@ -1595,46 +1806,42 @@ export default class View {
     });
   }
 
-  undoRefs(ref, phxEvent, onlyEls?) {
+  // Release all locks covered by the reply before applying the diff. Patch every
+  // affected view before notifying listeners so they see the latest DOM.
+  undoRefs(
+    ref,
+    phxEvent,
+    onlyEls: Array<Element> | null = null,
+    update: () => void = () => {},
+  ) {
     if (!this.isConnected()) {
+      update();
       return;
     } // exit if external form triggered
-    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const events: Array<() => void> = [];
+    const views = new Set<View>();
 
-    if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      DOM.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
+    this.liveSocket
+      .elementsWithRef(this.refSrc())
+      .filter((el) => !onlyEls || onlyEls.some((only) => only.contains(el)))
+      .forEach((el) => {
+        events.push(...new ElementRef(el).maybeUndo(ref, phxEvent));
+        const view = DOM.private(el, PHX_REF_LOCK);
+        if (view && !DOM.isLocked(el)) {
+          DOM.deletePrivate(el, PHX_REF_LOCK);
+          view.needsPatch = true;
+          views.add(view);
         }
-        // undo any child refs within parent first
-        DOM.all(parent, selector, (child) =>
-          this.undoElRef(child, ref, phxEvent),
-        );
-        this.undoElRef(parent, ref, phxEvent);
       });
-    } else {
-      DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
-    }
-  }
 
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
-      }
+    update();
+    // A loading selector can lock an element in another LiveView, as in
+    // JS.push("save", loading: "#nested-input"). That view receives no reply for
+    // this event, so patch it explicitly to apply its deferred updates.
+    views.forEach((view) => {
+      if (view.needsPatch && !view.isDestroyed()) view.update({}, []);
     });
+    events.forEach((dispatch) => dispatch());
   }
 
   refSrc() {
@@ -2139,16 +2346,20 @@ export default class View {
           // we can only start uploads when the tree is unlocked and the
           // necessary data attributes are set in the real DOM
           ElementRef.onUnlock(inputEl, () => {
-            if (LiveUploader.filesAwaitingPreflight(inputEl).length > 0) {
+            const form = inputEl.form;
+            if (
+              form &&
+              LiveUploader.filesAwaitingPreflight(inputEl).length > 0
+            ) {
               const [ref, _els] = refGenerator();
-              this.undoRefs(ref, phxEvent, [inputEl.form]);
+              this.undoRefs(ref, phxEvent, [form]);
               this.uploadFiles(
-                inputEl.form,
+                form,
                 phxEvent,
                 targetCtx,
                 (_uploads) => {
                   callback && callback(result.resp);
-                  this.triggerAwaitingSubmit(inputEl.form);
+                  this.triggerAwaitingSubmit(form);
                   this.undoRefs(ref, phxEvent);
                 },
                 // the change event itself was delivered, so there is no
@@ -2793,25 +3004,28 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  private findComponentOrClone(
-    cid: number,
-    root: Document | Element = document,
-  ): boolean {
-    if (DOM.findComponent(this.id, cid, root)) return true;
-    return DOM.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone = DOM.private(lock, PHX_REF_LOCK);
-      // This view doesn't patch the clones of a parent LiveView (#4444).
-      const owned = root !== document || this.ownsElement(lock);
-      return clone && owned && this.findComponentOrClone(cid, clone);
-    });
+  // Find components missing from the DOM. If updates are deferred, exclude
+  // components that a later patch can still insert.
+  private missingComponents(cids: number[], deferred: boolean): number[] {
+    if (cids.length === 0) return cids;
+    // Find all component elements in one query.
+    const selector = `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`;
+    const shown = new Set(
+      [document, this.parked]
+        .flatMap((root) => DOM.all(root, selector))
+        .map((el) => this.componentID(el)),
+    );
+    const missing = cids.filter((cid) => !shown.has(cid));
+    if (missing.length === 0 || !deferred) return missing;
+    const reachable = this.rendered!.reachableCIDs(shown);
+    return missing.filter((cid) => !reachable.has(cid));
   }
 
-  maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
-    });
+  maybePushComponentsDestroyed(destroyedCIDs, deferred = this.hasDeferred) {
+    let willDestroyCIDs = this.missingComponents(
+      destroyedCIDs.filter((cid) => !this.rendered!.isReported(cid)),
+      deferred,
+    );
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -2825,20 +3039,11 @@ export default class View {
     };
 
     if (willDestroyCIDs.length > 0) {
-      // we must reset the render change tracking for cids that
-      // could be added back from the server so we don't skip them
-      willDestroyCIDs.forEach((cid) => this.rendered!.resetRender(cid));
-
+      // Identify this cids_will_destroy message.
       const report = Symbol();
-      willDestroyCIDs.forEach((cid) => this.destroyReports.set(cid, report));
-      // Return the cids that no later cids_will_destroy message reported again,
-      // and forget their report.
-      const takeLatest = () =>
-        willDestroyCIDs.filter((cid) => {
-          if (this.destroyReports.get(cid) !== report) return false;
-          this.destroyReports.delete(cid);
-          return true;
-        });
+      willDestroyCIDs.forEach((cid) =>
+        this.rendered!.markReported(cid, report),
+      );
 
       this.pushWithReply(null, "cids_will_destroy", {
         cids: willDestroyCIDs,
@@ -2850,16 +3055,17 @@ export default class View {
             // See if any of the cids we wanted to destroy were added back,
             // if they were added back, we don't actually destroy them.
             //
-            // If we reported a cid again in the meantime, the server may have
-            // rendered the component in between, and the reply with that render
-            // may not have arrived yet. The DOM cannot tell us if the component
-            // is gone, so we skip the cid and let the later message decide (#4543).
-            //
-            // A component can also be in the clone of a locked element, which
-            // replaces the element when the lock is released (#4546).
-            let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
-            });
+            // Skip a cid that rendered or that we reported again in the meantime.
+            // If we reported it again, the server may have rendered the component
+            // in between, and the reply with that render may not have arrived
+            // yet. The DOM cannot tell us if the component is gone, so we let
+            // the later message decide (#4543).
+            let completelyDestroyCIDs = this.missingComponents(
+              willDestroyCIDs.filter((cid) =>
+                this.rendered!.isLatestReport(cid, report),
+              ),
+              this.hasDeferred,
+            );
 
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {
@@ -2874,7 +3080,6 @@ export default class View {
             }
           });
         } else {
-          takeLatest();
           onError(result, willDestroyCIDs);
         }
       });
@@ -2904,15 +3109,6 @@ export default class View {
     return this.liveSocket.binding(kind);
   }
 
-  // phx-portal
-  pushPortalElementId(id) {
-    this.portalElementIds.add(id);
-  }
-
-  dropPortalElementId(id) {
-    this.portalElementIds.delete(id);
-  }
-
   destroyPortalElements() {
     // We only unload the socket if we navigate away
     // (for example for a form submit or external navigation)
@@ -2920,12 +3116,8 @@ export default class View {
     // In fact, we actually need to keep the portal elements in
     // case this is an external form submission from a teleported form.
     if (!this.liveSocket.unloaded) {
-      this.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          el.remove();
-        }
-      });
+      this.portals.forEach(({ wrapper }) => wrapper.remove());
+      this.portals.clear();
     }
   }
 }

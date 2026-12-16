@@ -5,6 +5,7 @@ import {
 } from "phoenix_live_view/rendered/buffer";
 import {
   STATIC,
+  STREAM,
   COMPONENTS,
   KEYED,
   KEYED_COUNT,
@@ -20,7 +21,6 @@ describe("Rendered", () => {
       expect(simple.get()).toEqual({
         ...simpleDiffResult,
         [COMPONENTS]: {},
-        newRender: true,
       });
     });
 
@@ -146,8 +146,8 @@ describe("Rendered", () => {
       const diff2 = {
         [COMPONENTS]: {
           1: { [STATIC]: ["new"] },
-          2: { newRender: true, [STATIC]: -1 },
-          3: { newRender: true, [STATIC]: 1 },
+          2: { [STATIC]: -1 },
+          3: { [STATIC]: 1 },
         },
       };
       const rendered = new Rendered("123", diff1);
@@ -467,6 +467,51 @@ describe("Rendered", () => {
       expect(seen).toEqual([false]);
     });
 
+    test("only reports the stream items of the latest diff as changed", () => {
+      const seen: [string, boolean][] = [];
+      class StreamBuffer extends ReportingBuffer {
+        onExit({ node, index, changed }) {
+          if (typeof node[index] === "string")
+            seen.push([node[index], changed]);
+        }
+      }
+      const insert = (...ids: string[]) => ({
+        [KEYED]: { ...ids.map((id) => ({ 0: id })), [KEYED_COUNT]: ids.length },
+        [STREAM]: ["0", ids.map((id) => [id, -1, null, false]).reverse(), []],
+      });
+      const rendered = new Rendered(
+        "123",
+        {
+          0: { ...insert(), [STATIC]: ['<li id="', '"></li>'] },
+          [STATIC]: ["<ul>", "</ul>"],
+        },
+        () => StreamBuffer,
+      );
+      rendered.toString();
+      const update = (diff: object) => {
+        seen.length = 0;
+        rendered.mergeDiff(diff);
+        // A lock blocks the stream, so the items stay pending.
+        rendered.toString();
+        return seen;
+      };
+
+      expect(update({ 0: insert("a", "b") })).toEqual([
+        ["a", true],
+        ["b", true],
+      ]);
+      expect(update({ 0: insert("c", "a") })).toEqual([
+        ["b", false],
+        ["c", true],
+        ["a", true],
+      ]);
+      expect(update({})).toEqual([
+        ["b", false],
+        ["c", false],
+        ["a", false],
+      ]);
+    });
+
     test("does not touch the diff when debugging is disabled", () => {
       const rendered = new Rendered("123", {
         0: { 0: "one", [STATIC]: ["<span>", "</span>"] },
@@ -479,6 +524,172 @@ describe("Rendered", () => {
 
       expect(clone).not.toHaveBeenCalled();
       expect(diff).toEqual({ 0: { 0: "two" } });
+    });
+  });
+
+  describe("acknowledge", () => {
+    const row = (text: string) => ({ 0: text, s: ["<p>", "</p>"], r: 1 });
+    const create = () =>
+      new Rendered("123", { 0: row("a"), 1: row("b"), s: ["", "", ""] });
+
+    test("only skips elements that are on the page", () => {
+      const rendered = create();
+      expect(rendered.toString().buffer).not.toContain("data-phx-skip");
+      rendered.discard();
+      expect(rendered.toString().buffer).not.toContain("data-phx-skip");
+      // Simulate a lock on the first element.
+      rendered.acknowledge(new Set(["m1-123"]));
+      expect(rendered.toString().buffer).toBe(
+        '<p data-phx-id="m1-123">a</p><p data-phx-id="m2-123" data-phx-skip></p>',
+      );
+      rendered.acknowledge(new Set());
+
+      rendered.mergeDiff({ 0: { 0: "c" } });
+      expect(rendered.toString().buffer).toBe(
+        '<p data-phx-id="m1-123">c</p><p data-phx-id="m2-123" data-phx-skip></p>',
+      );
+    });
+
+    test("skips function components that a component diff did not change", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        s: ["", ""],
+        c: {
+          1: { 0: row("a"), 1: row("b"), s: ["<div>", "", "</div>"], r: 1 },
+        },
+      });
+      rendered.toString();
+      rendered.acknowledge(new Set());
+
+      rendered.mergeDiff({ c: { 1: { 0: { 0: "c" } } } });
+      expect(rendered.componentToString(1).buffer).toBe(
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123">' +
+          '<p data-phx-id="m1-123">c</p>' +
+          '<p data-phx-id="m2-123" data-phx-skip></p>' +
+          "</div>",
+      );
+    });
+
+    test("a component sharing statics gets fresh roots without invalidating the original", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        1: "",
+        s: ["", "", ""],
+        c: { 1: { 0: row("a"), s: ["<div>", "</div>"], r: 1 } },
+      });
+      rendered.toString();
+      rendered.acknowledge(new Set());
+
+      rendered.mergeDiff({ 1: 2, c: { 2: { s: -1 } } });
+      expect(rendered.toString().buffer).toBe(
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123" data-phx-skip></div>' +
+          '<div data-phx-id="c2-123" data-phx-component="2" data-phx-view="123">' +
+          '<p data-phx-id="m2-123">a</p></div>',
+      );
+    });
+  });
+
+  describe("streams", () => {
+    const items = (...ids: string[]) =>
+      Object.fromEntries([
+        ...ids.map((id, i) => [i, { 0: id.split(" ")[0], 1: id }]),
+        ["kc", ids.length],
+      ]);
+    const insert = (id: string) => [id, -1, null, false];
+    const s = ['<li id="', '">', "</li>"];
+    const render = (...diffs: [any, any[]][]) => {
+      const [[k, stream], ...rest] = diffs;
+      const rendered = new Rendered("123", {
+        0: { k, stream, s },
+        s: ["", ""],
+      });
+      let result = rendered.toString();
+      rest.forEach(([k, stream]) => {
+        rendered.mergeDiff({ 0: { k, stream } });
+        result = rendered.toString();
+      });
+      const texts = result.buffer.match(/>[^<]+/g) || [];
+      return { rendered, texts: texts.map((text) => text.slice(1)) };
+    };
+
+    const none = new Set<string>();
+
+    test("are rendered until they are acknowledged", () => {
+      const { rendered } = render([items("a"), ["ref", [insert("a")], []]]);
+      expect(rendered.toString().buffer).toBe('<li id="a">a</li>');
+      rendered.acknowledgeStream("ref", none);
+      expect(rendered.toString()).toEqual({ buffer: "", streams: new Set() });
+    });
+
+    test("keep all operations and the latest content of each item", () => {
+      const { rendered, texts } = render(
+        [items("a", "b"), ["ref", [insert("b"), insert("a")], ["x"]]],
+        [items("a 2", "c"), ["ref", [insert("c"), insert("a")], []]],
+        [items(), ["ref", [], ["b"]]],
+      );
+      expect(texts).toEqual(["a 2", "c"]);
+      const [{ operations }] = [...rendered.toString().streams] as any[];
+      // Inserts list the oldest item first.
+      expect(operations).toMatchObject([
+        { inserts: ["a", "b"].map(insert), deleteIds: ["x"], reset: false },
+        { inserts: ["a", "c"].map(insert), deleteIds: [], reset: false },
+        { inserts: [], deleteIds: ["b"], reset: false },
+      ]);
+    });
+
+    test("only keep the content of items that a lock blocked", () => {
+      const { rendered } = render([
+        items("a", "b"),
+        ["ref", [insert("b"), insert("a")], ["x"]],
+      ]);
+      rendered.acknowledgeStream("ref", new Set(["b"]));
+      const { buffer, streams } = rendered.toString();
+      expect(buffer).toBe('<li id="b">b</li>');
+      expect(([...streams] as any[])[0].operations).toEqual([]);
+      rendered.acknowledgeStream("ref", none);
+      expect(rendered.toString().buffer).toBe("");
+    });
+
+    test("skip previous operations on reset", () => {
+      const { rendered, texts } = render(
+        [items("a"), ["ref", [insert("a")], []]],
+        [items("b"), ["ref", [insert("b")], [], true]],
+      );
+      expect(texts).toEqual(["b"]);
+      const [{ operations }] = [...rendered.toString().streams] as any[];
+      expect(operations).toMatchObject([
+        { inserts: [insert("b")], deleteIds: [], reset: true },
+      ]);
+    });
+
+    // TODO: remove in LiveView 1.4
+    test("match inserts of servers before LiveView 1.3 by the ID in the HTML", () => {
+      // One render inserts a, b (filtered by the template), c, and a again.
+      const { rendered, texts } = render([
+        items("c", "a 2"),
+        [
+          "ref",
+          [insert("a"), insert("c"), insert("b"), ["a", 0, 5, false]],
+          [],
+        ],
+      ]);
+      expect(texts).toEqual(["c", "a 2"]);
+      const [{ operations, items: content }] = [
+        ...rendered.toString().streams,
+      ] as any[];
+      // The first insert of a decides where to add it.
+      expect(operations[0].inserts).toEqual([insert("c"), ["a", 0, 5, false]]);
+      expect([...content.keys()]).toEqual(["c", "a"]);
+    });
+
+    test("are forgotten if the server removes them", () => {
+      const { rendered } = render([items("a"), ["ref", [insert("a")], []]]);
+      rendered.mergeDiff({ 0: "" });
+      rendered.toString();
+      rendered.mergeDiff({
+        0: { k: items("b"), stream: ["ref", [insert("b")], []], s },
+      });
+      expect(rendered.toString().buffer).toBe('<li id="b">b</li>');
     });
   });
 });
@@ -575,7 +786,6 @@ const deepDiff2 = {
 const deepDiffResult = {
   "0": {
     "0": {
-      newRender: true,
       [KEYED]: {
         0: { 0: "user1058", 1: "2" },
         [KEYED_COUNT]: 1,
@@ -591,7 +801,6 @@ const deepDiffResult = {
       "  <table>\n    <thead>\n      <tr>\n        <th>Username</th>\n        <th></th>\n      </tr>\n    </thead>\n    <tbody>\n",
       "    </tbody>\n  </table>\n",
     ],
-    newRender: true,
     r: 1,
   },
   "1": {

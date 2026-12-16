@@ -1,5 +1,7 @@
 import {
   PHX_COMPONENT,
+  PHX_REF_LOCK,
+  PHX_VIEW_REF,
   PHX_PRUNE,
   PHX_ROOT_ID,
   PHX_SESSION,
@@ -9,8 +11,6 @@ import {
   PHX_TRIGGER_ACTION,
   PHX_UPDATE,
   PHX_PATCH_FOCUSED,
-  PHX_REF_SRC,
-  PHX_REF_LOCK,
   PHX_STREAM,
   PHX_STREAM_REF,
   PHX_VIEWPORT_TOP,
@@ -22,14 +22,19 @@ import {
 } from "./constants";
 
 import { detectDuplicateIds, detectInvalidStreamInserts } from "./utils";
-import ElementRef from "./element_ref";
 import DOM from "./dom";
 import DOMPostMorphRestorer from "./dom_post_morph_restorer";
 import morphdom from "morphdom";
 import View from "./view";
 import LiveSocket from "./live_socket";
+import { Stream, StreamPatch } from "./stream";
 
-type Stream = Set<any>;
+// During a patch, we attach `view.parked` so morphdom can find its children by
+// key. Without a key of its own, the container could match an unkeyed <div> in the
+// new HTML and lose its children. A symbol can never match an ID or magic ID,
+// which are always strings.
+const parkedKey = Symbol("parked");
+
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
   onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
@@ -42,14 +47,15 @@ type AfterDiscardedCallback = (el: Node) => void;
 type AfterTransitionsDiscardedCallback = (els: Element[]) => void;
 
 export default class DOMPatch {
+  // Magic IDs of skipped roots that this patch could not find, see
+  // placeholders.
+  readonly missingRoots = new Set<string>();
   private view: View;
   private liveSocket: LiveSocket;
   private container: Element;
   private rootID: string;
   private html: string | Node;
-  private streams: Stream;
-  private streamInserts: Record<string, any>;
-  private streamComponentRestore: Record<string, any>;
+  private streamPatch: StreamPatch;
   private targetCID: number | null;
   private pendingRemoves: any[];
   private phxRemove: string;
@@ -60,8 +66,12 @@ export default class DOMPatch {
   private afterPhxChildAddedCallbacks: AfterPhxChildAddedCallback[];
   private afterDiscardedCallbacks: AfterDiscardedCallback[];
   private afterTransitionsDiscardedCallbacks: AfterTransitionsDiscardedCallback[];
-  private withChildren: boolean;
-  private undoRef: number | null;
+  // IDs of updates blocked by a lock or a missing portal target.
+  private deferredIDs = new Set<string>();
+  // Roots inside of portals by magic ID, see findInPortals().
+  private portalRoots?: Map<string, Element>;
+  private lockedComponents?: Map<string, Element>;
+  private retry?: Set<Element>;
 
   constructor(
     view: View,
@@ -69,17 +79,15 @@ export default class DOMPatch {
     html: string | Node,
     streams: Set<Stream>,
     targetCID: number | null,
-    opts: { withChildren?: boolean; undoRef?: number } = {},
+    retry?: Set<Element>,
   ) {
     this.view = view;
     this.liveSocket = view.liveSocket;
     this.container = container;
     this.rootID = view.root.id;
     this.html = html;
-    this.streams = streams;
-    this.streamInserts = {};
-    this.streamComponentRestore = {};
     this.targetCID = targetCID;
+    this.retry = retry;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
     // If we patch a component, we always pass a string
@@ -92,12 +100,14 @@ export default class DOMPatch {
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    // unlock patches pass undoRef and must morph the locked element itself, not
-    // only its children. The first client ref is 0, so this must check for the
-    // option's presence rather than truthiness.
-    this.withChildren =
-      opts.withChildren || opts.undoRef !== undefined || false;
-    this.undoRef = opts.undoRef ?? null;
+    this.streamPatch = new StreamPatch(view, streams, {
+      removeItem: (el) => this.removeStreamItem(el),
+      // A limit or update_only can discard a component before it mounts.
+      // Reset its render state and report missing CIDs like any other removal.
+      discardItem: (el) => this.trackAfterDiscarded(el),
+      parkItem: (el) => this.park(el),
+      isDeferred: (id) => this.deferredIDs.has(id),
+    });
   }
 
   beforeUpdated(callback: BeforeUpdatedCallback) {
@@ -139,16 +149,7 @@ export default class DOMPatch {
     const { view, liveSocket, html, container } = this;
     const reportError = (code, message, metadata, context?) =>
       view.logError(code, message, metadata, context);
-    let targetContainer = this.targetContainer;
-
-    if (this.targetCID) {
-      const componentTarget = this.componentPatchTarget(targetContainer);
-      // A deferred ancestor may already have removed this component. Don't
-      // apply its diff to the visible subtree that is waiting to be removed.
-      if (!componentTarget) return;
-      targetContainer = componentTarget;
-    }
-
+    const targetContainer = this.targetContainer;
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } =
       focused && DOM.hasSelectionRange(focused) ? focused : {};
@@ -157,31 +158,48 @@ export default class DOMPatch {
     const phxViewportBottom = liveSocket.binding(PHX_VIEWPORT_BOTTOM);
     const phxTriggerExternal = liveSocket.binding(PHX_TRIGGER_ACTION);
     const phxPatchFocused = liveSocket.binding(PHX_PATCH_FOCUSED);
+    const parkedInputs = view.parked.hasChildNodes()
+      ? new Set(DOM.all(view.parked, "input:not([value])"))
+      : null;
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
+    // Let morphdom match unkeyed elements too. Along the paths to the locks,
+    // leave sibling subtrees alone. Once inside a lock, patch normally.
+    const retry = this.retry;
+    const ancestors = retry && this.retryAncestors(retry);
+    // Skipped roots that a previous patch could not find, see onNodeAdded.
+    const placeholders = new Set<Element>();
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
-    // as the portal target itself could be at the end of the DOM,
-    // it may not be present while morphing previous parts;
-    // therefore we apply all teleports after the morphing is done+
-    let portalCallbacks: Array<() => void> = [];
+    // Targets may come after their sources. Patch portals after the main
+    // morph and keep any components moving into them until then.
+    let pendingPortals = new Map<HTMLTemplateElement, HTMLTemplateElement>();
+    // The destination of each incoming LiveComponent, by magic ID.
+    const portalComponents = new Map<string, HTMLTemplateElement>();
+    const queuePortal = (source: HTMLTemplateElement, template = source) => {
+      pendingPortals.set(source, template);
+      const visit = (content: DocumentFragment) =>
+        DOM.all(content, `[${PHX_COMPONENT}], template`, (el) => {
+          const id = el.getAttribute(PHX_MAGIC_ID);
+          if (id && el.hasAttribute(PHX_COMPONENT))
+            portalComponents.set(id, source);
+          if (DOM.isPortalTemplate(el)) visit(el.content);
+        });
+      visit(template.content);
+    };
 
     let externalFormTriggered: Element | null = null;
+    let appliedStreams: Stream[] = [];
 
-    const morph = (
-      targetContainer,
-      source,
-      withChildren = this.withChildren,
-    ) => {
+    // A view patch only includes the container's children. Component and
+    // portal patches include the root. When applying append/prepend under a
+    // lock, always patch children only, even on a component root.
+    const morph = (targetContainer, source, childrenOnly: boolean) => {
       const morphCallbacks: MorphdomOptions = {
-        // normally, we are running with childrenOnly, as the patch HTML for a LV
-        // does not include the LV attrs (data-phx-session, etc.)
-        // when we are patching a live component, we do want to patch the root element as well;
-        // another case is the recursive patch of a stream item that was kept on reset (-> onBeforeNodeAdded)
-        childrenOnly:
-          targetContainer.getAttribute(PHX_COMPONENT) === null && !withChildren,
+        childrenOnly,
         keyedRoot: targetContainer.getAttribute(PHX_COMPONENT) != null,
         getNodeKey: (node) => {
+          if (node === view.parked) return parkedKey;
           if (!(node instanceof Element)) return null;
           if (DOM.isPhxDestroyed(node)) {
             return null;
@@ -206,29 +224,8 @@ export default class DOMPatch {
         },
         // tell morphdom how to add a child
         addChild: (parent: Element, child: Element) => {
-          const { ref, streamAt } = this.getStreamInsert(child);
-          if (ref === undefined) {
-            return parent.appendChild(child);
-          }
-
-          this.setStreamRef(child, ref);
-
-          // streaming
-          if (streamAt === 0) {
-            parent.insertAdjacentElement("afterbegin", child);
-          } else if (streamAt === -1) {
-            const lastChild = parent.lastElementChild;
-            if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-              const nonStreamChild = parent.querySelector(
-                `:scope > :not([${PHX_STREAM_REF}])`,
-              );
-              parent.insertBefore(child, nonStreamChild);
-            } else {
-              parent.appendChild(child);
-            }
-          } else if (streamAt > 0) {
-            const sibling = parent.children[streamAt] ?? null;
-            parent.insertBefore(child, sibling);
+          if (!this.streamPatch.addItem(parent, child)) {
+            parent.appendChild(child);
           }
         },
         onBeforeNodeAdded: (el) => {
@@ -236,25 +233,9 @@ export default class DOMPatch {
             return el;
           }
 
-          // don't add update_only nodes if they did not already exist
-          if (
-            this.getStreamInsert(el)?.updateOnly &&
-            !this.streamComponentRestore[el.id]
-          ) {
-            return false;
-          }
-
           DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
 
-          let morphedEl = el;
-          // this is a stream item that was kept on reset, recursively morph it
-          if (this.streamComponentRestore[el.id]) {
-            morphedEl = this.streamComponentRestore[el.id];
-            delete this.streamComponentRestore[el.id];
-            morph(morphedEl, el, true);
-          }
-
-          return morphedEl;
+          return el;
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
@@ -262,11 +243,50 @@ export default class DOMPatch {
             return;
           }
 
-          this.maybeReOrderStream(el, true);
+          // A component patch only indexes its own subtree. Reuse a component
+          // moving from behind a lock, as a full patch would. Two nodes with
+          // the same key would confuse the next full patch.
+          if (this.targetCID !== null && el.hasAttribute(PHX_COMPONENT)) {
+            const existing = this.findInLocks(el);
+            if (existing) {
+              el.replaceWith(existing);
+              this.streamPatch.reuseItem(existing, el);
+              if (!this.skipCIDSibling(el)) {
+                morph(existing, el, false);
+                // morphdom would otherwise visit the old children of the
+                // placeholder a second time in handleNodeAdded.
+                el.replaceChildren();
+              }
+              return;
+            }
+          }
+          if (DOM.isPhxUpdate(el, phxUpdate, [PHX_STREAM])) {
+            this.streamPatch.patchContainer(el, el, isJoinPatch);
+          }
+
+          // A component can move out of a portal. The main morph does not index
+          // portal content, so replace the skip marker with the existing element.
+          // If the component also changed, only the roots inside it are skipped.
+          if (this.skipCIDSibling(el)) {
+            const existing = this.findInPortals(el);
+            if (existing) {
+              el.replaceWith(existing);
+              return;
+            }
+            // The page shows this root, but not where this patch can find it.
+            // For example, a component moves to another parent component, and
+            // the new parent updates first. The old parent may still render
+            // the root, so we can't move it. Keep the empty element as a
+            // placeholder, and let the view render the root in full.
+            this.missingRoots.add(el.getAttribute(PHX_MAGIC_ID)!);
+            if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
+            this.deferAncestors(el.parentElement!);
+            return;
+          }
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
+            queuePortal(el);
           }
 
           // hack to fix Safari handling of img srcset and video tags
@@ -302,6 +322,11 @@ export default class DOMPatch {
             return true;
           }
 
+          // Keep the parking container and its children even though the new HTML
+          // omits it.
+          if (el === view.parked) {
+            return false;
+          }
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
@@ -320,24 +345,14 @@ export default class DOMPatch {
           if (el.getAttribute(PHX_TELEPORTED_REF)) {
             return false;
           }
+          if (this.park(el, portalComponents)) {
+            return false;
+          }
           if (this.maybePendingRemove(el)) {
             return false;
           }
           if (this.skipCIDSibling(el)) {
             return false;
-          }
-
-          if (DOM.isPortalTemplate(el)) {
-            // if the portal template itself is removed, remove the teleported element as well;
-            // we also perform a check after morphdom is finished to catch parent removals
-            const teleportedEl = document.getElementById(
-              el.content.firstElementChild?.id || "",
-            );
-            if (teleportedEl) {
-              teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded!(teleportedEl);
-              this.view.dropPortalElementId(teleportedEl.id);
-            }
           }
 
           return true;
@@ -346,10 +361,20 @@ export default class DOMPatch {
           if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }
-          updates.push(el);
-          this.maybeReOrderStream(el, false);
+          (placeholders.has(el) ? added : updates).push(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          if (
+            ancestors?.has(fromEl.parentElement!) &&
+            fromEl !== targetContainer &&
+            !ancestors.has(fromEl) &&
+            !retry!.has(fromEl)
+          ) {
+            return false;
+          }
+          if (this.streamPatch.streamById.size) {
+            this.streamPatch.reuseItem(fromEl, toEl);
+          }
           DOM.syncPendingAttrs(fromEl, toEl);
           DOM.maintainPrivateHooks(
             fromEl,
@@ -365,13 +390,6 @@ export default class DOMPatch {
           const focusedSelectChanged =
             isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            // A skipped update returns before the normal update path below, so
-            // it must still perform the lock bookkeeping that keeps private
-            // cloned trees in sync.
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
-            // if this is a live component used in a stream, we may need to reorder it
-            this.maybeReOrderStream(fromEl);
             return false;
           }
           if (DOM.isPhxSticky(fromEl)) {
@@ -408,21 +426,33 @@ export default class DOMPatch {
           ) {
             return false;
           }
-          // Transfer nested deferred updates before checking the live lock, so
-          // a still-locked child doesn't acquire another intermediate clone.
-          if (
-            !DOM.isPhxChild(toEl) &&
-            this.copyNestedPrivateLock(fromEl, toEl)
-          ) {
+          // Defer updates to the locked subtree until the server replies. A nested
+          // LiveView manages its own content, so the parent can still patch its
+          // container attributes.
+          if (DOM.isLocked(fromEl) && !DOM.isPhxChild(toEl)) {
+            DOM.applyStickyOperations(fromEl);
+            view.markDeferred(fromEl, this.targetCID);
+            this.deferContent(fromEl, toEl);
+            // Apply append and prepend updates immediately, even under a lock. The
+            // server sends only the new children, and a later diff can overwrite
+            // them before the lock clears.
+            const selector = `[${phxUpdate}=append], [${phxUpdate}=prepend]`;
+            [toEl, ...DOM.all(toEl, selector)].forEach((to) => {
+              const from =
+                to === toEl ? fromEl : document.getElementById(to.id);
+              if (!to.matches(selector) || !from || !fromEl.contains(from)) {
+                return;
+              }
+              appendPrependUpdates.push(
+                new DOMPostMorphRestorer(from, to, to.getAttribute(phxUpdate)),
+              );
+              morph(from, to.cloneNode(true), true);
+            });
             return false;
           }
-          // If the element has PHX_REF_SRC, it is loading or locked and awaiting an ack.
-          // If it's locked, we clone the fromEl tree and instruct morphdom to use
-          // the cloned tree as the source of the morph for this branch from here on out.
-          // We keep a reference to the cloned tree in the element's private data, and
-          // on ack (view.undoRefs), we morph the cloned tree with the true fromEl in the DOM to
-          // apply any changes that happened while the element was locked.
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
+          const hasNewItems =
+            DOM.isPhxUpdate(toEl, phxUpdate, [PHX_STREAM]) &&
+            this.streamPatch.patchContainer(fromEl, toEl, isJoinPatch);
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
@@ -441,13 +471,7 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
-            // for the magicId optimization we need to ensure that the template contents
-            // are properly updated as they are used when restoring a cloned tree
-            // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
-            // the HTML parser would drop nested forms, even when it should not.
-            // https://issues.chromium.org/issues/490290430
-            fromEl.content.replaceChildren(toEl.content.cloneNode(true));
+            queuePortal(fromEl, toEl);
             return false;
           }
 
@@ -480,87 +504,80 @@ export default class DOMPatch {
               );
             }
 
+            // When restoring a parked input, morphdom would clear the user's text
+            // if the new HTML omitted the value. Preserve the text unless the
+            // server supplies a value or changes the input type.
+            if (
+              parkedInputs?.has(fromEl) &&
+              DOM.isTextualInput(fromEl) &&
+              fromEl.type === toEl.type &&
+              !toEl.hasAttribute("value")
+            ) {
+              toEl.value = fromEl.value;
+            }
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
+            if (this.skipCIDSibling(fromEl)) placeholders.add(fromEl);
             this.trackBeforeUpdated(fromEl, toEl);
-            return fromEl;
+            // Morphdom indexes the keys of an element that we return. It does
+            // not know the items that moved here from outside of the subtree
+            // it patches, and would add them a second time.
+            return hasNewItems ? fromEl : true;
           }
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      return morphdom(targetContainer, source, morphCallbacks);
     };
 
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
-      this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
-        inserts.forEach(([key, streamAt, limit, updateOnly]) => {
-          this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
-        });
-        if (reset !== undefined) {
-          DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-            this.removeStreamChildElement(child);
-          });
-        }
-        deleteIds.forEach((id) => {
-          const child = document.getElementById(id);
-          if (child) {
-            this.removeStreamChildElement(child);
-          }
-        });
-      });
+      if (view.parked.hasChildNodes()) {
+        // Let morphdom reuse parked nodes by key.
+        targetContainer.appendChild(view.parked);
+      }
+      morph(targetContainer, html, this.targetCID === null);
+      view.parked.remove();
 
-      // clear stream items from the dead render if they are not inserted again
-      if (isJoinPatch) {
-        DOM.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`)
-          // it is important to filter the element before removing them, as
-          // it may happen that streams are nested and the owner check fails if
-          // a parent is removed before a child
-          .filter((el) => this.view.ownsElement(el))
-          .forEach((el) => {
-            Array.from(el.children).forEach((child) => {
-              // we already performed the owner check, each child is guaranteed to be owned
-              // by the view. To prevent the nested owner check from failing in case of nested
-              // streams where the parent is removed before the child, we force the removal
-              this.removeStreamChildElement(child, true);
-            });
-          });
+      // Restore parked portals first. Otherwise each portal patch would have to
+      // index the content of all others that are still parked.
+      this.restorePortals();
+
+      // Patch one level at a time, including nested portals up to depth 5.
+      for (let depth = 0; pendingPortals.size && depth < 5; depth++) {
+        const current = pendingPortals;
+        pendingPortals = new Map();
+        this.parkPortalComponents(current, portalComponents);
+        current.forEach((template, source) =>
+          this.teleport(source, template, morph),
+        );
       }
 
-      morph(targetContainer, html);
+      appliedStreams = this.streamPatch.finish();
 
-      // normal patch complete, teleport elements now
-      // and handle nested teleportation up to depth 5
-      let teleportCount = 0;
-      while (portalCallbacks.length > 0 && teleportCount < 5) {
-        const copy = portalCallbacks.slice();
-        portalCallbacks = [];
-        copy.forEach((callback) => callback());
-        teleportCount++;
-      }
-
-      // check for any teleported elements that are not in the view any more
-      // and remove them
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
-          }
-        }
-      });
+      // Wait for all portal patches before discarding parked nodes. A portal can
+      // reuse a node or add its ID to `deferredIDs` if its destination is locked.
+      this.discardParked();
+      this.syncPortals().forEach((el) => this.trackAfterDiscarded(el));
     });
+
+    // Report deferred roots and stream items so Rendered emits them in full next
+    // time.
+    view.acknowledgePatch(
+      this.deferredIDs,
+      appliedStreams,
+      this.streamPatch.deferredItems,
+    );
 
     if (liveSocket.isDebugEnabled()) {
       detectDuplicateIds(reportError);
-      detectInvalidStreamInserts(this.streamInserts, reportError);
+      detectInvalidStreamInserts(
+        Object.fromEntries(
+          [...this.streamPatch.streamById.keys()].map((id) => [id, true]),
+        ),
+        reportError,
+      );
       // warn if there are any inputs named "id"
       Array.from(document.querySelectorAll("input[name=id]")).forEach(
         (node) => {
@@ -587,7 +604,8 @@ export default class DOMPatch {
     );
     DOM.dispatchEvent(document, "phx:update");
     added.forEach((el) => this.trackAfterAdded(el));
-    updates.forEach((el) => this.trackAfterUpdated(el));
+    // Skip callbacks for items that a stream limit removed during this patch.
+    updates.forEach((el) => el.isConnected && this.trackAfterUpdated(el));
 
     this.transitionPendingRemoves();
 
@@ -641,7 +659,22 @@ export default class DOMPatch {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
 
+  // A portal target can disappear while its source is still on the page.
+  // Detach the wrapper before walking the discarded subtree.
+  private parkPortals(el: Element) {
+    if (!this.view.portals.size || !el.firstElementChild) return;
+    DOM.all(el, `[${PHX_TELEPORTED_REF}="${this.view.id}"]`, (wrapper) =>
+      this.view.parked.appendChild(wrapper),
+    );
+  }
+
   private onNodeDiscarded(el) {
+    // Morphdom reports a replaced component root before detaching it.
+    if (
+      el instanceof Element &&
+      (!el.parentNode || el === this.targetContainer)
+    )
+      this.parkPortals(el);
     // nested view handling
     if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
       this.liveSocket.destroyViewByEl(el);
@@ -658,121 +691,12 @@ export default class DOMPatch {
     }
   }
 
-  private removeStreamChildElement(child, force = false) {
-    // make sure to only remove elements owned by the current view
-    // see https://github.com/phoenixframework/phoenix_live_view/issues/3047
-    // and https://github.com/phoenixframework/phoenix_live_view/issues/3681
-    if (!force && !this.view.ownsElement(child)) {
-      return;
-    }
-
-    // we need to store the node if it is actually re-added in the same patch
-    // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
-    if (this.streamInserts[child.id]) {
-      this.streamComponentRestore[child.id] = child;
-      child.remove();
-    } else {
-      // only remove the element now if it has no phx-remove binding
-      if (!this.maybePendingRemove(child)) {
-        child.remove();
-        this.onNodeDiscarded(child);
-      }
-    }
-  }
-
-  private getStreamInsert(el) {
-    const insert = el.id ? this.streamInserts[el.id] : {};
-    return insert || {};
-  }
-
-  private setStreamRef(el, ref) {
-    DOM.putSticky(el, PHX_STREAM_REF, (el) =>
-      el.setAttribute(PHX_STREAM_REF, ref),
-    );
-  }
-
-  private maybeReOrderStream(el: Element, isNew = false) {
-    const { ref, streamAt, reset } = this.getStreamInsert(el);
-    if (streamAt === undefined) {
-      return;
-    }
-
-    // we need to set the PHX_STREAM_REF here as well as addChild is invoked only for parents
-    this.setStreamRef(el, ref);
-
-    if (!reset && !isNew) {
-      // we only reorder if the element is new or it's a stream reset
-      return;
-    }
-
-    // check if the element has a parent element;
-    // it doesn't if we are currently recursively morphing (restoring a saved stream child)
-    // because the element is not yet added to the real dom;
-    // reordering does not make sense in that case anyway
-    if (!el.parentElement) {
-      return;
-    }
-
-    if (streamAt === 0) {
-      this.moveOrInsertBefore(
-        el.parentElement,
-        el,
-        el.parentElement.firstElementChild,
-      );
-    } else if (streamAt > 0) {
-      const children = Array.from(el.parentElement.children);
-      const oldIndex = children.indexOf(el);
-      if (streamAt >= children.length - 1) {
-        this.moveOrInsertBefore(el.parentElement, el, null);
-      } else {
-        const sibling = children[streamAt];
-        if (oldIndex > streamAt) {
-          this.moveOrInsertBefore(el.parentElement, el, sibling);
-        } else {
-          this.moveOrInsertBefore(
-            el.parentElement,
-            el,
-            sibling.nextElementSibling,
-          );
-        }
-      }
-    }
-
-    this.maybeLimitStream(el);
-  }
-
-  // Reorder a child within its parent. When supported, use the atomic
-  // moveBefore (https://developer.mozilla.org/en-US/docs/Web/API/Node/moveBefore)
-  // so connected custom elements (and other state-bearing nodes like iframes)
-  // are not disconnected and reconnected by the move. Falls back to
-  // insertBefore otherwise. Passing `ref === null` moves to the end.
-  // See also https://github.com/phoenixframework/phoenix_live_view/issues/4212.
-  private moveOrInsertBefore(parent, child, ref) {
-    if (typeof parent.moveBefore === "function") {
-      try {
-        parent.moveBefore(child, ref);
-        return;
-      } catch {
-        // moveBefore can throw (e.g. HierarchyRequestError) in cases where
-        // an atomic move is not possible; fall back to insertBefore.
-      }
-    }
-    parent.insertBefore(child, ref);
-  }
-
-  private maybeLimitStream(el) {
-    const { limit } = this.getStreamInsert(el);
-    if (limit !== null) {
-      const children = Array.from(el.parentElement.children);
-      if (limit < 0 && children.length > limit * -1) {
-        children
-          .slice(0, children.length + limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      } else if (limit >= 0 && children.length > limit) {
-        children
-          .slice(limit)
-          .forEach((child) => this.removeStreamChildElement(child));
-      }
+  private removeStreamItem(el) {
+    if (this.pendingRemoves.includes(el)) return;
+    // only remove the element now if it has no phx-remove binding
+    if (!this.maybePendingRemove(el)) {
+      el.remove();
+      this.onNodeDiscarded(el);
     }
   }
 
@@ -781,13 +705,17 @@ export default class DOMPatch {
     if (pendingRemoves.length > 0) {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
+          this.parkPortals(el);
           const child = DOM.firstPhxChild(el);
           if (child) {
             liveSocket.destroyViewByEl(child);
           }
           el.remove();
         });
-        this.trackAfterTransitionsDiscarded(pendingRemoves);
+        this.trackAfterTransitionsDiscarded([
+          ...pendingRemoves,
+          ...this.syncPortals(),
+        ]);
       });
     }
   }
@@ -812,129 +740,267 @@ export default class DOMPatch {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
 
-  private componentPatchTarget(
-    target: Element,
-    boundary: Element | null = null,
-  ): Element | null {
-    let outermostLock: Element | null = null;
-    for (
-      let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`);
-      lock && lock !== boundary;
-      lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)
-    ) {
-      // Locks owned by a parent LiveView must not capture this view's patches:
-      // ancestor unlocks don't morph nested LiveViews (#4444).
-      if (boundary === null && !this.view.ownsElement(lock)) break;
-      outermostLock = lock;
-    }
-    if (!outermostLock) return target;
-
-    // Start at the outermost lock, then descend through the corresponding
-    // clones. The nearest live lock may have no clone because its deferred
-    // updates live inside an ancestor's clone instead. Create missing clones
-    // too, so component-only diffs can't bypass a lock before a full patch.
-    const clone = this.maybeCloneLockedElement(outermostLock, false);
-    const component = DOM.findComponent(this.view.id, this.targetCID!, clone);
-    return component ? this.componentPatchTarget(component, clone) : null;
+  // A lock or a missing portal target blocked the update. Keep the affected
+  // roots, nodes moving into the subtree and pending stream changes for retry.
+  private deferContent(fromEl: Element, toEl: Element) {
+    this.deferAncestors(fromEl);
+    // Collect IDs from the new subtree, including the locked element itself.
+    //
+    // - Magic IDs: Rendered decides for each root on its own whether to skip it.
+    //   The patch did not apply the roots inside the locked element either. If
+    //   we only deferred `outer`, the next render would skip them.
+    // - Element IDs: park() keeps elements that the server moved into this
+    //   subtree, and StreamPatch.finish() keeps the changes of a stream in it.
+    //
+    // Each <template> stores its content in a separate document fragment.
+    const visit = (root: Element | DocumentFragment) => {
+      const els = DOM.all(root, `[id], [${PHX_MAGIC_ID}], template`);
+      if (root instanceof Element) els.unshift(root);
+      els.forEach((el) => {
+        const magicID = el.getAttribute(PHX_MAGIC_ID);
+        if (magicID) this.deferredIDs.add(magicID);
+        if (el.id) this.deferredIDs.add(el.id);
+        if (el instanceof HTMLTemplateElement) {
+          this.streamPatch.deferMarker(el);
+          visit(el.content);
+        }
+      });
+    };
+    visit(toEl);
   }
 
-  private maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC)) return fromEl;
-
-    const ref = new ElementRef(fromEl);
-    // Only perform the clone step while the element remains locked. lockRef and
-    // undoRef can be 0 for the first event, so compare against null explicitly.
-    if (
-      !fromEl.hasAttribute(PHX_REF_LOCK) ||
-      (this.undoRef !== null && ref.isLockUndoneBy(this.undoRef))
-    ) {
-      return fromEl;
+  // The patch did not apply the content of the given element. Find everything
+  // around it that must render again.
+  //
+  // - Roots: their templates can set attributes on a locked element. For example,
+  //   m1 must render again to update the button's class.
+  //
+  //       <div data-phx-id="m1">
+  //         <button class={@class} data-phx-ref-lock="1">Save</button>
+  //       </div>
+  //
+  // - Stream items: Rendered must keep their content for the next patch, because
+  //   the tree has no other copy.
+  //
+  // Stop at the nearest component, as it renders everything inside of it. A full
+  // render may not reach it, see View.patchUnappliedComponents(). Also stop at
+  // the container of the LiveView, as it can be nested in another one.
+  private deferAncestors(start: Element) {
+    const selector = [
+      PHX_MAGIC_ID,
+      PHX_STREAM_REF,
+      PHX_TELEPORTED_SRC,
+      PHX_SESSION,
+    ]
+      .map((attr) => `[${attr}]`)
+      .join(", ");
+    let el = start.closest(selector);
+    while (el && !el.hasAttribute(PHX_SESSION)) {
+      const magicID = el.getAttribute(PHX_MAGIC_ID);
+      if (magicID) this.deferredIDs.add(magicID);
+      if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
+      if (el.hasAttribute(PHX_COMPONENT)) break;
+      // Portal content renders in a separate tree. Continue at its <template>.
+      const src = el.getAttribute(PHX_TELEPORTED_SRC);
+      const parent = src ? document.getElementById(src) : el.parentElement;
+      el = parent && parent.closest(selector);
     }
+  }
 
-    DOM.applyStickyOperations(fromEl);
-    const clone = fromEl.hasAttribute(PHX_REF_LOCK)
-      ? DOM.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true)
+  // Keep nodes moving into a locked subtree or a portal that patches later.
+  // Return true only if we parked the node itself.
+  private park(
+    el: Element,
+    portalComponents?: Map<string, HTMLTemplateElement>,
+  ): boolean {
+    if (this.deferredIDs.size === 0 && !portalComponents?.size) return false;
+    const isDeferred = (el: Element) =>
+      this.deferredIDs.has(el.id || el.getAttribute(PHX_MAGIC_ID) || "") ||
+      portalComponents?.has(el.getAttribute(PHX_MAGIC_ID) || "");
+    const { parked } = this.view;
+    if (isDeferred(el)) {
+      parked.appendChild(el);
+      return true;
+    }
+    // If only descendants moved, park them and let morphdom remove the wrapper.
+    DOM.all(el, `[id], [${PHX_MAGIC_ID}]`).forEach((child) => {
+      // Skip descendants that already moved with a parked ancestor.
+      if (isDeferred(child) && el.contains(child)) parked.appendChild(child);
+    });
+    return false;
+  }
+
+  // Discard parked nodes that no longer have a locked destination.
+  private discardParked() {
+    // A component patch only sees locks within that component.
+    if (this.targetCID !== null) return;
+    Array.from(this.view.parked.children).forEach((el) => {
+      if (el.hasAttribute(PHX_TELEPORTED_SRC)) return;
+      if (!this.park(el)) {
+        el.remove();
+        this.onNodeDiscarded(el);
+      }
+    });
+  }
+
+  // When moving between portals, the destination may patch first. Park the
+  // component before either portal patches. Only a source that is changing
+  // or disappearing can lose a component.
+  private parkPortalComponents(
+    pending: Map<HTMLTemplateElement, HTMLTemplateElement>,
+    destinations: Map<string, HTMLTemplateElement>,
+  ) {
+    if (!destinations.size) return;
+    this.view.portals.forEach(({ source, wrapper }) => {
+      if (source.isConnected && (pending.size === 1 || !pending.has(source)))
+        return;
+      DOM.all(wrapper, `[${PHX_COMPONENT}]`, (el) => {
+        const dest = destinations.get(el.getAttribute(PHX_MAGIC_ID)!);
+        if (dest && dest !== source) this.view.parked.appendChild(el);
+      });
+    });
+  }
+
+  // Follow a portal back to its source, just like deferAncestors. Start a
+  // normal patch at the outermost retry root even if it contains other locks.
+  private retryAncestors(roots: Set<Element>) {
+    const ancestors = new Set<Element>();
+    roots.forEach((el) => {
+      const path: Element[] = [];
+      while (el !== this.targetContainer) {
+        const src = el.getAttribute(PHX_TELEPORTED_SRC);
+        const parent = src ? document.getElementById(src) : el.parentElement;
+        if (!parent || roots.has(parent)) return;
+        if (ancestors.has(parent)) break;
+        path.push(parent);
+        el = parent;
+      }
+      path.forEach((ancestor) => ancestors.add(ancestor));
+    });
+    return ancestors;
+  }
+
+  private findInLocks(el: Element): Element | null {
+    if (!this.lockedComponents) {
+      const roots = (this.lockedComponents = new Map<string, Element>());
+      const selector = `[${PHX_REF_LOCK}] [${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+      DOM.all(document, selector, (root) => {
+        if (
+          !this.targetContainer.contains(root) &&
+          this.view.ownsElement(root.closest(`[${PHX_REF_LOCK}]`)!)
+        ) {
+          roots.set(root.getAttribute(PHX_MAGIC_ID)!, root);
+        }
+      });
+    }
+    const existing = this.lockedComponents.get(el.getAttribute(PHX_MAGIC_ID)!);
+    return existing?.isConnected &&
+      !existing.contains(el) &&
+      existing.nodeName === el.nodeName &&
+      !this.targetContainer.contains(existing)
+      ? existing
       : null;
-    if (!clone) return fromEl;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, clone);
-    return isFocusedFormEl ? fromEl : clone;
   }
 
-  private copyNestedPrivateLock(fromEl, toEl) {
-    // During unlock morphs, toEl may contain a nested element with its own
-    // private clone. Transfer it, but don't morph the intermediate snapshot:
-    // stale attributes (such as phx-patch-focused) could overwrite client state
-    // before undoElRef applies the nested clone. If its lock is still pending,
-    // the live subtree must remain unchanged until its own ack instead.
-    // undoRef can be 0, so presence is checked against null.
-    if (this.undoRef === null || !DOM.private(toEl, PHX_REF_LOCK)) return false;
-
-    DOM.putPrivate(fromEl, PHX_REF_LOCK, DOM.private(toEl, PHX_REF_LOCK));
-    // The child may already have been unlocked in the live DOM while its
-    // ancestor remained locked. Restore only the clone's lock bookkeeping so
-    // undoElRef still visits it and reconciles its deferred subtree.
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-    }
-    return true;
-  }
-
-  private teleport(el, morph) {
-    const targetSelector = el.getAttribute(PHX_PORTAL);
-    const portalContainer = document.querySelector(targetSelector);
-    if (!portalContainer) {
-      throw new Error(
-        "portal target with selector " + targetSelector + " not found",
+  private findInPortals(el: Element): Element | null {
+    if (!this.view.portals.size) return null;
+    if (!this.portalRoots) {
+      const roots = (this.portalRoots = new Map<string, Element>());
+      this.view.portals.forEach(({ wrapper }) =>
+        DOM.all(wrapper, `[${PHX_MAGIC_ID}]`, (root) =>
+          roots.set(root.getAttribute(PHX_MAGIC_ID)!, root),
+        ),
       );
     }
-    // phx-portal templates must have a single root element, so we assume this to be
-    // the case here
-    const toTeleport = el.content.firstElementChild;
-    // the PHX_SKIP optimization can also apply inside of the <template> elements
-    if (this.skipCIDSibling(toTeleport)) {
-      return;
-    }
+    const existing = this.portalRoots.get(el.getAttribute(PHX_MAGIC_ID) || "");
+    return existing?.closest(`[${PHX_TELEPORTED_REF}]`) &&
+      !existing.contains(el)
+      ? existing
+      : null;
+  }
+
+  // The portal source can be skipped entirely when only the target changes.
+  // Restore the original wrapper if its target is back, and discard it only
+  // when its source is gone.
+  private syncPortals(): Element[] {
+    const { portals, parked } = this.view;
+    const removed: Element[] = [];
+    portals.forEach(({ source, wrapper }, id) => {
+      if (!source.isConnected && !parked.contains(source)) {
+        portals.delete(id);
+        wrapper.remove();
+        this.parkPortals(wrapper);
+        [wrapper, ...DOM.all(wrapper, "*")].forEach((el) => {
+          if (DOM.isPhxChild(el) || DOM.isPhxSticky(el)) {
+            this.liveSocket.destroyViewByEl(el);
+          }
+        });
+        removed.push(wrapper);
+      }
+    });
+    this.restorePortals();
+    return removed;
+  }
+
+  // Move wrappers to their target, or park them while it is missing.
+  private restorePortals() {
+    const { portals, parked } = this.view;
+    portals.forEach(({ source, wrapper, target }) => {
+      if (wrapper.isConnected) return;
+      if (!source.isConnected && !parked.contains(source)) return;
+      const container = document.querySelector(target) || parked;
+      if (wrapper.parentElement !== container) container.appendChild(wrapper);
+    });
+  }
+
+  private teleport(
+    source: HTMLTemplateElement,
+    template: HTMLTemplateElement,
+    morph,
+  ) {
+    // A portal has a single wrapper with a stable ID.
+    const toTeleport = template.content.firstElementChild;
     if (!toTeleport?.id) {
       throw new Error(
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const existing = document.getElementById(toTeleport.id);
-    let portalTarget;
-    if (existing) {
-      // check if the element needs to be moved to another target
-      if (!portalContainer.contains(existing)) {
-        portalContainer.appendChild(existing);
+    const { portals, parked } = this.view;
+    const previous = portals.get(toTeleport.id);
+    const target = template.getAttribute(PHX_PORTAL)!;
+    const container = document.querySelector(target);
+    if (!container) {
+      // An existing target can disappear temporarily. Still report a missing
+      // target on the first render or when the selector changes.
+      if (previous?.target === target && previous.source === source) {
+        this.deferContent(source, template);
+        return;
       }
-      // we already teleported in a previous patch
-      portalTarget = existing;
-    } else {
-      // create empty target and morph it recursively
-      portalTarget = document.createElementNS(
-        toTeleport.namespaceURI,
-        toTeleport.localName,
-      );
-      portalContainer.appendChild(portalTarget);
+      throw new Error("portal target with selector " + target + " not found");
     }
-    // mark the target as teleported;
-    // to prevent unnecessary attribute modifications, we set the attribute
-    // on the source and remove it after morphing (we could also just keep it)
-    // otherwise morphdom would remove it, as the ref is not present in the source
-    // and we'd need to set it back after each morph
-    toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
-    toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
-    // We need to clone the element, because in some cases morphdom might
-    // morph the same element multiple times and morphdom modifies the source
-    // element.
-    morph(portalTarget, toTeleport.cloneNode(true), true);
-    toTeleport.removeAttribute(PHX_TELEPORTED_REF);
-    toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
-    // store a reference to the teleported element in the view
-    // to cleanup when the view is destroyed, in case the portal target
-    // is outside the view itself
-    this.view.pushPortalElementId(toTeleport.id);
+    if (this.skipCIDSibling(toTeleport)) return;
+
+    const existing =
+      document.getElementById(toTeleport.id) || previous?.wrapper;
+    const wrapper =
+      existing ||
+      document.createElementNS(toTeleport.namespaceURI, toTeleport.localName);
+    if (!container.contains(wrapper)) container.appendChild(wrapper);
+
+    // Morph a copy so the template can be used again.
+    const content = toTeleport.cloneNode(true) as Element;
+    content.setAttribute(PHX_TELEPORTED_REF, this.view.id);
+    content.setAttribute(PHX_TELEPORTED_SRC, source.id);
+
+    // Attach parked nodes to each portal in turn. Morphdom can only match
+    // keys within the subtree it is patching.
+    if (parked.hasChildNodes()) wrapper.appendChild(parked);
+    try {
+      const updated = morph(wrapper, content, false);
+      portals.set(toTeleport.id, { source, target, wrapper: updated });
+    } finally {
+      parked.remove();
+    }
   }
 
   private handleRuntimeHook(el: HTMLScriptElement, source: string) {

@@ -1087,6 +1087,27 @@ export default class LiveSocket {
     );
   }
 
+  /**
+   * Find elements locked or marked as loading by the LiveView with ID `src`. Ref
+   * numbers alone are ambiguous because each LiveView assigns its own.
+   *
+   * @internal
+   */
+  elementsWithRef(src: string): Element[] {
+    const selector = `[${PHX_REF_SRC}="${CSS.escape(src)}"]`;
+    const elements = DOM.all(document, selector);
+    // A loading selector can target another view's element. Check that view's
+    // parked nodes for refs issued by this view.
+    const visit = (view: View) => {
+      if (!view.parked.isConnected && view.parked.hasChildNodes()) {
+        DOM.all(view.parked, selector, (el) => elements.push(el));
+      }
+      view.eachChild(visit);
+    };
+    Object.values(this.roots).forEach(visit);
+    return elements;
+  }
+
   /** @internal */
   getRootById(id) {
     return this.roots[id];

@@ -107,8 +107,12 @@ export class RenderingBuffer {
   /**
    * Brackets one entry of a keyed comprehension. Entries hold dynamics without
    * being one themselves, so they are opened separately from `enter`.
+   *
+   * `index` is the position of the entry in the diff. It is null for a stream
+   * item of an earlier diff that the page does not show yet, for example because
+   * the stream is locked.
    */
-  beginKeyedEntry(_index: number): void {}
+  beginKeyedEntry(_index: number | null): void {}
 
   endKeyedEntry(): void {}
 }
@@ -213,7 +217,7 @@ export class ReportingBuffer extends RenderingBuffer {
     this.onExit(this.frames.pop()!);
   }
 
-  beginKeyedEntry(index: number): void {
+  beginKeyedEntry(index: number | null): void {
     this.cursors.push(this.keyedEntry(this.currentDiff(), index));
   }
 
@@ -221,7 +225,8 @@ export class ReportingBuffer extends RenderingBuffer {
     this.cursors.pop();
   }
 
-  protected keyedEntry(diffNode: DiffCursor, index: number): DiffCursor {
+  protected keyedEntry(diffNode: DiffCursor, index: number | null): DiffCursor {
+    if (index === null) return undefined;
     const keyed = this.diffFor(diffNode, KEYED);
     if (keyed === ALL_CHANGED || keyed === undefined) {
       return keyed;
