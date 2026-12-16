@@ -49,8 +49,25 @@ const top = (scrollContainer: HTMLElement | null) => {
   }
 };
 
-const isAtViewportTop = (el: Element, scrollContainer: HTMLElement | null) => {
-  const rect = el.getBoundingClientRect();
+const findRenderedChild = (
+  child: Element | null,
+  sibling: "nextElementSibling" | "previousElementSibling",
+) => {
+  while (child) {
+    const rect = child.getBoundingClientRect();
+    // A zero-sized element can still have a layout box.
+    if (rect.width || rect.height || child.getClientRects().length) {
+      return { child, rect };
+    }
+    child = child[sibling];
+  }
+  return null;
+};
+
+const isAtViewportTop = (
+  rect: DOMRect,
+  scrollContainer: HTMLElement | null,
+) => {
   return (
     Math.ceil(rect.top) >= top(scrollContainer) &&
     Math.floor(rect.top) <= bottom(scrollContainer)
@@ -58,10 +75,9 @@ const isAtViewportTop = (el: Element, scrollContainer: HTMLElement | null) => {
 };
 
 const isAtViewportBottom = (
-  el: Element,
+  rect: DOMRect,
   scrollContainer: HTMLElement | null,
 ) => {
-  const rect = el.getBoundingClientRect();
   return (
     Math.ceil(rect.bottom) >= top(scrollContainer) &&
     Math.floor(rect.bottom) <= bottom(scrollContainer)
@@ -156,33 +172,32 @@ const InfiniteScroll: Hook<
       const bottomEvent = this.el.getAttribute(
         this.liveSocket.binding("viewport-bottom"),
       );
-      const lastChild = this.el.lastElementChild;
-      const firstChild = this.el.firstElementChild;
       const isScrollingUp = scrollNow < scrollBefore;
       const isScrollingDown = scrollNow > scrollBefore;
+      const first =
+        isScrollingUp && topEvent
+          ? findRenderedChild(this.el.firstElementChild, "nextElementSibling")
+          : null;
+      const last =
+        isScrollingDown && bottomEvent
+          ? findRenderedChild(
+              this.el.lastElementChild,
+              "previousElementSibling",
+            )
+          : null;
 
       // el overran while scrolling up
-      if (isScrollingUp && topEvent && !topOverran && rect.top >= 0) {
+      if (first && !topOverran && rect.top >= 0) {
         topOverran = true;
-        onTopOverrun(topEvent, firstChild);
+        onTopOverrun(topEvent, first.child);
       } else if (isScrollingDown && topOverran && rect.top <= 0) {
         topOverran = false;
       }
 
-      if (
-        topEvent &&
-        isScrollingUp &&
-        firstChild &&
-        isAtViewportTop(firstChild, this.scrollContainer)
-      ) {
-        onFirstChildAtTop(topEvent, firstChild);
-      } else if (
-        bottomEvent &&
-        isScrollingDown &&
-        lastChild &&
-        isAtViewportBottom(lastChild, this.scrollContainer)
-      ) {
-        onLastChildAtBottom(bottomEvent, lastChild);
+      if (first && isAtViewportTop(first.rect, this.scrollContainer)) {
+        onFirstChildAtTop(topEvent, first.child);
+      } else if (last && isAtViewportBottom(last.rect, this.scrollContainer)) {
+        onLastChildAtBottom(bottomEvent, last.child);
       }
       scrollBefore = scrollNow;
     };
