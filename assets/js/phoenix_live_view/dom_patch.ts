@@ -92,7 +92,7 @@ export default class DOMPatch {
     this.streamPatch = new StreamPatch(view, streams, {
       removeItem: (el) => this.removeStreamItem(el),
       // A limit or update_only can discard a component before it mounts.
-      // Revoke its magic IDs and report missing CIDs like any other removal.
+      // Reset its render state and report missing CIDs like any other removal.
       discardItem: (el) => this.trackAfterDiscarded(el),
       parkItem: (el) => this.park(el),
       isDeferred: (id) => this.deferredIDs.has(id),

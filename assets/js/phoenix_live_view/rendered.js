@@ -91,13 +91,16 @@ import { logError } from "./diagnostics";
 // Because of locks, rendering a root does not guarantee that the patch applied
 // it. We track the two steps separately so we do not lose updates.
 //
-// 1. mergeDiff() removes changed roots from `applied`.
-// 2. toString() or componentToString() skips a root only if its magic ID is in
-//    `applied` and all its descendants can be skipped. It records the magic IDs
-//    of roots rendered in full in `emitted`.
+// 1. mergeDiff() clears the applied flag on changed roots.
+// 2. A render skips a root only if its flag is set and all its descendants
+//    can be skipped. It records roots rendered in full in `emitted`.
 // 3. DOMPatch applies the HTML and reports which updates it deferred.
-// 4. acknowledge() adds the IDs in `emitted` to `applied`, excluding deferred
-//    roots.
+// 4. acknowledge() sets the flag on each emitted root unless it was deferred.
+//
+// The flag belongs to the rendered root. Replacing a subtree or releasing a
+// stream entry drops its flags with it, even when morphdom reuses the element.
+// This assumes a portal target stays mounted while its source exists. Removing
+// the target alone can leave the portal's roots marked as applied.
 //
 // For example, root m1 contains a counter and a button. The user clicked the
 // button, so the button is locked.
@@ -112,7 +115,7 @@ import { logError } from "./diagnostics";
 // Before the server replies to the click, a diff from handle_info changes the
 // counter to 2 and the class to "busy".
 //
-// 1. mergeDiff() removes m1 from `applied`.
+// 1. mergeDiff() clears the applied flag on m1.
 // 2. toString() renders m1 in full and adds it to `emitted`.
 //
 //        <div data-phx-id="m1-phx-F1">
@@ -130,36 +133,34 @@ import { logError } from "./diagnostics";
 //          </button>
 //        </div>
 //
-// 4. acknowledge() leaves m1 out of `applied`.
+// 4. acknowledge() leaves the flag on m1 cleared.
 //
 // The reply to the click contains no changes to m1. The view removes the lock
-// and patches again. Since m1 is not in `applied`, toString() renders it in
+// and patches again. With the flag cleared, toString() renders it in
 // full again, and DOMPatch sets the class to "busy". The patch defers nothing,
-// so acknowledge() adds m1 to `applied`. Later renders can emit the empty
+// so acknowledge() marks m1 as applied. Later renders can emit the empty
 // element:
 //
 //     <div data-phx-id="m1-phx-F1" data-phx-skip></div>
 //
-// If step 4 had added m1 to `applied`, the render after the reply would already
+// If step 4 had marked m1 as applied, the render after the reply would already
 // emit the empty element, and the button would keep the class "idle".
 //
 // A root counts as applied unless DOMPatch reports it as deferred. We do not
 // use the opposite rule and acknowledge only the roots that morphdom visits.
 // Morphdom also stops without a lock, for example at phx-update="ignore" and at
 // a <template>. The roots inside would never be acknowledged, and a root that
-// is not in `applied` renders in full on every patch, together with all its
+// has its flag cleared renders in full on every patch, together with all its
 // enclosing roots.
 //
-// When a root leaves the DOM, revoke() removes its ID from `applied`.
+// When a component leaves the DOM, resetRender() clears its flags in case
+// the server reuses the component before it is pruned.
 //
 // A full render does not reach a component inside a stream item that is already
 // on the page, because the tree no longer contains the item. After a lock clears,
 // the view therefore also patches every component on the page that is not applied.
 //
 // Pending changes of streams are not part of the tree, see stream.ts.
-
-// Avoid scanning the DOM to prune small sets.
-const MIN_PRUNE_SIZE = 1000;
 
 /** @internal */
 export default class Rendered {
@@ -178,12 +179,8 @@ export default class Rendered {
     this.viewId = viewId;
     this.rendered = {};
     this.magicId = 0;
-    // Magic IDs of roots whose latest content has been applied.
-    this.applied = new Set();
-    // Prune when the number of applied IDs exceeds this threshold.
-    this.pruneAt = MIN_PRUNE_SIZE;
-    // Magic IDs of roots rendered in full during this render.
-    this.emitted = new Set();
+    // Roots rendered in full during the current patch.
+    this.emitted = [];
     // Pending changes by stream ref.
     this.streams = new Map();
     // Preserve the order of deferred operations across streams in the same container.
@@ -264,10 +261,10 @@ export default class Rendered {
    * deferred roots out so the next render retries them.
    */
   acknowledge(deferred) {
-    this.emitted.forEach((id) => {
-      if (!deferred.has(id)) this.applied.add(id);
+    this.emitted.forEach((root) => {
+      root.applied = !deferred.has(root.magicId);
     });
-    this.emitted.clear();
+    this.emitted.length = 0;
   }
 
   /**
@@ -304,7 +301,7 @@ export default class Rendered {
    * this to find components that a full render did not reach.
    */
   isApplied(cid) {
-    if (!this.applied.has(this.componentMagicID(cid))) return false;
+    if (!this.rendered[COMPONENTS][cid]?.applied) return false;
     for (const stream of this.streams.values()) {
       if (stream.cid === cid) return false;
     }
@@ -322,44 +319,21 @@ export default class Rendered {
   /**
    * Must be called for HTML that is not applied to the page. It forgets the roots
    * that the render recorded in `emitted`. Otherwise the next acknowledge() would
-   * add them to `applied`, and later renders would skip them although the page
+   * mark them as applied, and later renders would skip them although the page
    * never received their content.
    *
    * (The only caller is View.deferComponent(). It renders a component in a locked
    * element only to store its stream changes.)
    */
   discard() {
-    this.emitted.clear();
+    this.emitted.length = 0;
   }
 
-  /**
-   * Force a full render next time. Call this when a diff changes a root or when
-   * its element leaves the DOM. If the root returns, a skip marker alone cannot
-   * restore its content.
-   */
-  revoke(magicId) {
-    this.applied.delete(magicId);
-  }
-
-  /**
-   * A replacement root gets a new magic ID. If morphdom reuses the element by DOM
-   * ID, no removal callback revokes the old magic ID. Ignored content can also
-   * leave stale IDs in `applied`.
-   *
-   * Prune once the set exceeds both the minimum size and twice its size after the
-   * last pruning.
-   */
-  needsPrune() {
-    return this.applied.size > this.pruneAt;
-  }
-
-  /**
-   * Drop IDs absent from `onPage`. Dropping an ID still in use only costs an extra
-   * full render of that root.
-   */
-  prune(onPage) {
-    this.applied.forEach((id) => onPage.has(id) || this.applied.delete(id));
-    this.pruneAt = Math.max(MIN_PRUNE_SIZE, this.applied.size * 2);
+  // A component can return before the server confirms its destruction.
+  // Its root and nested function components must then render in full.
+  resetRender(cid) {
+    const component = this.rendered[COMPONENTS][cid];
+    if (component) this.resetRoots(component, false);
   }
 
   /**
@@ -434,7 +408,6 @@ export default class Rendered {
           delete newc[cid].reported;
         }
         oldc[cid] = newc[cid];
-        this.revoke(this.componentMagicID(cid));
       }
       diff[COMPONENTS] = newc;
     }
@@ -498,7 +471,7 @@ export default class Rendered {
         }
       }
     }
-    this.revoke(target.magicId);
+    if (target.applied) target.applied = false;
   }
 
   clone(diff) {
@@ -552,24 +525,18 @@ export default class Rendered {
     }
   }
 
-  // Merges cid trees together, copying statics from source tree.
-  //
-  // The `pruneMagicId` is passed to control pruning the magicId of the
-  // target. We must always prune the magicId when we are sharing statics
-  // from another component. If not pruning, we revoke it like mutableMerge,
-  // to force the new version to be rendered instead of skipped. Subtrees that
-  // the diff does not touch are then reused, so their roots can still be
-  // skipped.
-  //
+  // A component update clears the applied flag on changed roots. Untouched
+  // subtrees keep their flags. When borrowing statics from another component,
+  // copy the entire tree and clear both the flags and the original magic IDs.
   cloneMerge(target, source, pruneMagicId) {
     let merged;
     if (source[KEYED]) {
       merged = this.clone(target);
       this.mergeKeyed(merged, source);
-      // The non-keyed branch below prunes as it recurses; the keyed clone has
-      // to be walked separately.
+      // The keyed clone needs a separate walk. The non-keyed branch below
+      // resets each root as it recurses.
       if (pruneMagicId) {
-        this.pruneInternalIds(merged);
+        this.resetRoots(merged, true);
       }
     } else {
       merged = { ...target, ...source };
@@ -585,23 +552,20 @@ export default class Rendered {
     }
     if (pruneMagicId) {
       delete merged.magicId;
-    } else {
-      this.revoke(target.magicId);
     }
+    if (merged.applied) merged.applied = false;
     return merged;
   }
 
-  // A component sharing statics with another cid is cloned from that cid's
-  // tree, which would otherwise carry that cid's magic IDs along. They identify
-  // the node they came from, so a duplicate would be wrong for as long as the
-  // clone lives.
-  pruneInternalIds(rendered) {
+  // Only a copy for a different component needs new magic IDs.
+  resetRoots(rendered, pruneMagicId) {
     for (const key in rendered) {
       if (isObject(rendered[key])) {
-        this.pruneInternalIds(rendered[key]);
+        this.resetRoots(rendered[key], pruneMagicId);
       }
     }
-    delete rendered.magicId;
+    if (pruneMagicId) delete rendered.magicId;
+    if (rendered.applied) rendered.applied = false;
   }
 
   componentToString(cid) {
@@ -683,14 +647,13 @@ export default class Rendered {
     // component with an empty skip tag here would throw away the inserted row.
     if (isRoot) {
       const { magicId } = rendered;
-      const skip =
-        this.applied.has(magicId) && this.emitCount === emitCountBefore;
+      const skip = rendered.applied && this.emitCount === emitCountBefore;
       const attrs = { [PHX_MAGIC_ID]: magicId, ...rootAttrs };
       if (skip) {
         attrs[PHX_SKIP] = true;
       } else {
-        this.applied.delete(magicId);
-        this.emitted.add(magicId);
+        rendered.applied = false;
+        this.emitted.push(rendered);
         this.emitCount++;
       }
       output.buffer.endRoot(attrs, skip);

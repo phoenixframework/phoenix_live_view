@@ -6,7 +6,6 @@ import {
   CONSECUTIVE_RELOADS,
   PHX_AUTO_RECOVER,
   PHX_COMPONENT,
-  PHX_MAGIC_ID,
   PHX_VIEW_REF,
   PHX_CONNECTED_CLASS,
   PHX_DISABLE_WITH,
@@ -789,9 +788,6 @@ export default class View {
   afterElementsRemoved(elements, pruneCids) {
     const destroyedCIDs: Array<number> = [];
     elements.forEach((parent) => {
-      [parent, ...DOM.all(parent, `[${PHX_MAGIC_ID}]`)]
-        .filter((el) => !el.isConnected && !this.parked.contains(el))
-        .forEach((el) => this.rendered!.revoke(el.getAttribute(PHX_MAGIC_ID)));
       const components = DOM.all(
         parent,
         `[${PHX_VIEW_REF}="${this.id}"][${PHX_COMPONENT}]`,
@@ -807,6 +803,9 @@ export default class View {
           destroyedCIDs.indexOf(cid) === -1 &&
           el.getAttribute(PHX_VIEW_REF) === this.id
         ) {
+          if (!el.isConnected && !this.parked.contains(el)) {
+            this.rendered!.resetRender(cid);
+          }
           destroyedCIDs.push(cid);
         }
       });
@@ -1182,14 +1181,6 @@ export default class View {
     deferredItems: Set<string>,
   ) {
     this.rendered?.acknowledge(deferredIDs);
-    if (this.rendered?.needsPrune()) {
-      const els = [document, this.parked].flatMap((root) =>
-        DOM.all(root, `[${PHX_MAGIC_ID}]`),
-      );
-      this.rendered.prune(
-        new Set(els.map((el) => el.getAttribute(PHX_MAGIC_ID))),
-      );
-    }
     streams.forEach(({ ref }) =>
       this.rendered?.acknowledgeStream(ref, deferredItems),
     );

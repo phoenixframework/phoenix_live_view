@@ -69,6 +69,27 @@ describe("streams", () => {
     expect(calls.sort()).toEqual(["mounted a", "mounted b", "mounted c"]);
   });
 
+  test("a limit preserves the function component in the empty state", () => {
+    update({
+      0: { 0: "Empty!", s: ["<span>", "</span>"], r: 1 },
+      1: initial("0", [["a"]]),
+      s: [
+        '<ul id="list" phx-update="stream"><li id="empty">',
+        "</li>",
+        "</ul>",
+      ],
+    });
+    const empty = find("#empty");
+    update({ 1: stream("0", [["b", 0, 2]]) });
+    expect(ids("#list")).toBe("b a empty");
+    update({ 1: stream("0", [["c", 0, 2]]) });
+    expect(ids("#list")).toBe("c b empty");
+    update({ 1: stream("0", [], [], true) });
+    expect(ids("#list")).toBe("empty");
+    expect(find("#empty").textContent).toBe("Empty!");
+    expect(find("#empty")).toBe(empty);
+  });
+
   test.each([0, 1])("move to a new list at position %i", (to) => {
     const from = 1 - to;
     update({

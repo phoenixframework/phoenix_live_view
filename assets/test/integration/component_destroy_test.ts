@@ -10,7 +10,7 @@ describe("destroying components", () => {
   let view: any;
   let pushes: Push[];
 
-  const COMPONENT = { 0: "item", s: ['<div id="item">', "</div>"], r: 1 };
+  const item = () => ({ 0: "item", s: ['<div id="item">', "</div>"], r: 1 });
   const update = (diff: object) => view.update(diff, []);
   const show = (component?: object) =>
     update({ 0: 1, ...(component ? { c: { 1: component } } : {}) });
@@ -36,7 +36,7 @@ describe("destroying components", () => {
           pushes.push({ event, cids: payload.cids, reply });
         });
       });
-    update({ 0: 1, 1: "0", c: { 1: COMPONENT }, s: ["", "<p>", "</p>"] });
+    update({ 0: 1, 1: "0", c: { 1: item() }, s: ["", "<p>", "</p>"] });
   });
 
   afterEach(() => {
@@ -81,7 +81,7 @@ describe("destroying components", () => {
     ]);
     await reply(pushes[0]);
     // the reply to "show": the server rendered the component in full
-    show(COMPONENT);
+    show(item());
     await reply(pushes[1]);
     expect(sent()).toHaveLength(2);
     expect(document.getElementById("item")).not.toBeNull();
@@ -108,7 +108,7 @@ describe("destroying components", () => {
       0: 1,
       1: "0",
       2: "0",
-      c: { 1: COMPONENT },
+      c: { 1: item() },
       s: ["", "<p>", '</p><button id="lock">', "</button>"],
     });
     const lock = document.getElementById("lock")!;
@@ -141,7 +141,7 @@ describe("destroying components", () => {
       1: "0",
       c: {
         1: { 0: 2, s: ['<div id="parent">', "</div>"], r: 1 },
-        2: COMPONENT,
+        2: item(),
       },
       s: ["", '<button id="lock">', "</button>"],
     });
@@ -159,7 +159,7 @@ describe("destroying components", () => {
     await reply(pushes[0]);
     expect(sent()[2]).toEqual(["cids_destroyed", [1]]);
     view.undoRefs(ref, "event");
-    update({ c: { 1: { 0: 2 }, 2: COMPONENT } });
+    update({ c: { 1: { 0: 2 }, 2: item() } });
     await reply(pushes[1]);
     expect(sent()[3]).toEqual(["cids_destroyed", [2]]);
   });
@@ -196,7 +196,7 @@ describe("destroying components", () => {
       ["without a component diff", {}],
       ["with an empty component diff", { c: { 1: {} } }],
     ])("by the LiveView, %s", async (_label, componentDiff) => {
-      update({ 0: conditional(1), 1: "0", c: { 1: COMPONENT }, s: WRAPPER });
+      update({ 0: conditional(1), 1: "0", c: { 1: item() }, s: WRAPPER });
       hide();
       const ref = lock();
       update({ 0: conditional(1), ...componentDiff });
@@ -217,7 +217,7 @@ describe("destroying components", () => {
             s: ["<section>", "</section>"],
             r: 1,
           },
-          2: COMPONENT,
+          2: item(),
         },
         s: WRAPPER,
       });
@@ -232,7 +232,7 @@ describe("destroying components", () => {
       update({
         0: conditional(1),
         1: "0",
-        c: { 1: COMPONENT },
+        c: { 1: item() },
         s: ['<div id="wrapper"><div id="inner">', "</div></div><p>", "</p>"],
       });
       hide();

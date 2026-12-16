@@ -328,13 +328,15 @@ export class StreamPatch {
       }
     });
 
-    // 3. Remove all other items, also from the new HTML.
+    // 3. Remove all other items, also from the new HTML. A limit can exclude
+    // a non-stream child like the empty state. Keep it if the template still
+    // renders it, since its unchanged children may be skip markers.
     current.forEach((el) => {
       if (isNew || positions.has(el.id)) return;
       if (this.streamById.has(el.id)) {
         // Another stream may insert the item. Keep the element until then.
         this.movedItems.add(el);
-      } else {
+      } else if (!newIDs.has(el.id)) {
         this.callbacks.removeItem(el);
       }
     });

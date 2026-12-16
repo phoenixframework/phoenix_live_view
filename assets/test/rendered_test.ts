@@ -497,10 +497,10 @@ describe("Rendered", () => {
         '<p data-phx-id="m1-123">a</p><p data-phx-id="m2-123" data-phx-skip></p>',
       );
       rendered.acknowledge(new Set());
-      rendered.revoke("m2-123");
+
       rendered.mergeDiff({ 0: { 0: "c" } });
       expect(rendered.toString().buffer).toBe(
-        '<p data-phx-id="m1-123">c</p><p data-phx-id="m2-123">b</p>',
+        '<p data-phx-id="m1-123">c</p><p data-phx-id="m2-123" data-phx-skip></p>',
       );
     });
 
@@ -521,6 +521,24 @@ describe("Rendered", () => {
           '<p data-phx-id="m1-123">c</p>' +
           '<p data-phx-id="m2-123" data-phx-skip></p>' +
           "</div>",
+      );
+    });
+
+    test("a component sharing statics gets fresh roots without invalidating the original", () => {
+      const rendered = new Rendered("123", {
+        0: 1,
+        1: "",
+        s: ["", "", ""],
+        c: { 1: { 0: row("a"), s: ["<div>", "</div>"], r: 1 } },
+      });
+      rendered.toString();
+      rendered.acknowledge(new Set());
+
+      rendered.mergeDiff({ 1: 2, c: { 2: { s: -1 } } });
+      expect(rendered.toString().buffer).toBe(
+        '<div data-phx-id="c1-123" data-phx-component="1" data-phx-view="123" data-phx-skip></div>' +
+          '<div data-phx-id="c2-123" data-phx-component="2" data-phx-view="123">' +
+          '<p data-phx-id="m2-123">a</p></div>',
       );
     });
   });
