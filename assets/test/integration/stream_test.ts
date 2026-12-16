@@ -237,4 +237,50 @@ describe("streams", () => {
       expect(calls).toEqual([]);
     });
   });
+
+  describe.each([
+    ["first", 1, 2],
+    ["last", 2, 1],
+  ])("move an item to the list in the %s component", (_name, to, from) => {
+    const add = () =>
+      update({ c: { [to]: { 0: stream(String(to), [["x", 0]]) } } });
+    const remove = () =>
+      update({ c: { [from]: { 0: stream(String(from), [], ["x"]) } } });
+
+    beforeEach(() => {
+      const component = (cid: number) => ({
+        ...list(`list-${cid}`, String(cid), [
+          [`item-${cid}`],
+          ...(cid === from ? [["x"] as Insert] : []),
+        ]),
+        r: 1,
+      });
+      update({
+        0: 1,
+        1: 2,
+        s: ["", "", ""],
+        c: { 1: component(1), 2: component(2) },
+      });
+      calls.length = 0;
+    });
+
+    test("if the new list updates first", () => {
+      const x = find("#x");
+      add();
+      expect(ids(`#list-${to}`)).toBe(`x item-${to}`);
+      remove();
+      expect(ids(`#list-${to}`)).toBe(`x item-${to}`);
+      expect(ids(`#list-${from}`)).toBe(`item-${from}`);
+      expect(find("#x")).toBe(x);
+      expect(calls).toEqual([]);
+    });
+
+    test("if the old list updates first", () => {
+      remove();
+      add();
+      expect(ids(`#list-${to}`)).toBe(`x item-${to}`);
+      expect(ids(`#list-${from}`)).toBe(`item-${from}`);
+      expect(calls).toEqual(["destroyed x", "mounted x"]);
+    });
+  });
 });

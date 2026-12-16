@@ -156,6 +156,12 @@ import { logError } from "./diagnostics";
 // When a component leaves the DOM, resetRender() clears its flags in case
 // the server reuses the component before it is pruned.
 //
+// A patch may not find the element of a skipped root. For example, a component
+// moves to another parent component, and the new parent updates first. The patch
+// of the new parent only looks for the element inside of the new parent. DOMPatch
+// reports these roots, resetMissing() clears their flags, and the view patches
+// again.
+//
 // A full render does not reach a component inside a stream item that is already
 // on the page, because the tree no longer contains the item. After a lock clears,
 // the view therefore also patches every component on the page that is not applied.
@@ -340,6 +346,28 @@ export default class Rendered {
   }
 
   /**
+   * Render the roots with the given magic IDs in full, together with everything
+   * inside of them.
+   */
+  resetMissing(magicIds) {
+    const cids = new Set();
+    const visit = (rendered) => {
+      if (!isObject(rendered)) return;
+      if (magicIds.has(rendered.magicId)) {
+        this.resetRoots(rendered, false);
+        this.collectCIDs(rendered, cids);
+      } else {
+        for (const key in rendered) visit(rendered[key]);
+      }
+    };
+    visit(this.rendered);
+    this.streams.forEach(({ items }) =>
+      items.forEach(({ item }) => visit(item)),
+    );
+    cids.forEach((cid) => this.resetRender(cid));
+  }
+
+  /**
    * Return component IDs reachable from the tree or pending stream items. A
    * deferred component can still appear in a later patch, so the view must check
    * reachability before reporting it as removed.
@@ -349,27 +377,31 @@ export default class Rendered {
    */
   reachableCIDs(shown) {
     const cids = new Set();
-    const visit = (rendered) => {
-      if (typeof rendered === "number") {
-        if (cids.has(rendered)) return;
-        cids.add(rendered);
-        visit(this.rendered[COMPONENTS][rendered]);
-      } else if (isObject(rendered)) {
-        // Follow numeric keys for dynamic values and KEYED for comprehension
-        // entries.
-        for (const key in rendered) {
-          if (key === KEYED || /^\d+$/.test(key)) visit(rendered[key]);
-        }
-      }
-    };
-    visit(this.rendered);
+    this.collectCIDs(this.rendered, cids);
     // A component in an acknowledged stream item is no longer reachable
     // from the LiveView template, but it can still render deferred children.
-    shown.forEach(visit);
+    shown.forEach((cid) => this.collectCIDs(cid, cids));
     this.streams.forEach(({ items }) =>
-      items.forEach(({ item }) => visit(item)),
+      items.forEach(({ item }) => this.collectCIDs(item, cids)),
     );
     return cids;
+  }
+
+  // Add the IDs of all components inside of a dynamic value to `cids`.
+  collectCIDs(rendered, cids) {
+    if (typeof rendered === "number") {
+      if (cids.has(rendered)) return;
+      cids.add(rendered);
+      this.collectCIDs(this.rendered[COMPONENTS][rendered], cids);
+    } else if (isObject(rendered)) {
+      // Follow numeric keys for dynamic values and KEYED for comprehension
+      // entries.
+      for (const key in rendered) {
+        if (key === KEYED || /^\d+$/.test(key)) {
+          this.collectCIDs(rendered[key], cids);
+        }
+      }
+    }
   }
 
   mergeDiff(diff) {

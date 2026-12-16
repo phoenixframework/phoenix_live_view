@@ -268,9 +268,15 @@ export class StreamPatch {
    * patches the items. `toEl` is the container in the new HTML. It holds the
    * content of new and changed items. If the container is new, `fromEl` and `toEl`
    * are the same element.
+   *
+   * Return whether items from somewhere else on the page moved into the container.
    */
-  patchContainer(fromEl: Element, toEl: Element, isJoinPatch: boolean) {
-    if (this.streams.size === 0 && !isJoinPatch) return;
+  patchContainer(
+    fromEl: Element,
+    toEl: Element,
+    isJoinPatch: boolean,
+  ): boolean {
+    if (this.streams.size === 0 && !isJoinPatch) return false;
     const isNew = fromEl === toEl;
     const incoming = this.elementChildren(toEl);
     // A diff without inserts doesn't identify the container. Remember the
@@ -288,11 +294,11 @@ export class StreamPatch {
     this.streams.forEach((stream) => {
       if (!stream.items.size && refs.has(stream.ref)) matching.add(stream);
     });
-    if (!matching.size && !isJoinPatch) return;
+    if (!matching.size && !isJoinPatch) return false;
     DOM.putPrivate(fromEl, PHX_STREAM_REF, refs);
     matching.forEach((stream) => this.patched.add(stream));
 
-    if (!isNew && !isJoinPatch && this.onlyUpdates(fromEl)) return;
+    if (!isNew && !isJoinPatch && this.onlyUpdates(fromEl)) return false;
 
     // 1. Compute the new list of children.
     const current = this.elementChildren(fromEl).filter(
@@ -349,8 +355,10 @@ export class StreamPatch {
 
     // 4. Reorder the elements. Morphdom adds the new ones, see addItem().
     let next = fromEl.firstElementChild;
+    let hasNewItems = false;
     children.forEach(({ el }) => {
       if (!el) return;
+      if (el.parentElement !== fromEl) hasNewItems = true;
       // Skip elements that are not part of the list, for example removed items
       // with a phx-remove transition.
       while (next && (!positions.has(next.id) || DOM.isPhxDestroyed(next))) {
@@ -359,6 +367,7 @@ export class StreamPatch {
       if (el === next) next = next.nextElementSibling;
       else this.moveOrInsertBefore(fromEl, el, next);
     });
+    return hasNewItems;
   }
 
   /**

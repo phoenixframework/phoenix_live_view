@@ -35,7 +35,7 @@ const parkedKey = Symbol("parked");
 
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
-  onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean;
+  onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
 };
 type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
 type AfterAddedCallback = (el: Node) => void;
@@ -45,6 +45,9 @@ type AfterDiscardedCallback = (el: Node) => void;
 type AfterTransitionsDiscardedCallback = (els: Element[]) => void;
 
 export default class DOMPatch {
+  // Magic IDs of skipped roots that this patch could not find, see
+  // placeholders.
+  readonly missingRoots = new Set<string>();
   private view: View;
   private liveSocket: LiveSocket;
   private container: Element;
@@ -154,6 +157,8 @@ export default class DOMPatch {
       : null;
     const added: Array<Node> = [];
     const updates: Array<Element> = [];
+    // Skipped roots that a previous patch could not find, see onNodeAdded.
+    const placeholders = new Set<Element>();
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
     // Targets may come after their sources. Patch portals after the main
@@ -241,6 +246,15 @@ export default class DOMPatch {
               el.replaceWith(existing);
               return;
             }
+            // The page shows this root, but not where this patch can find it.
+            // For example, a component moves to another parent component, and
+            // the new parent updates first. The old parent may still render
+            // the root, so we can't move it. Keep the empty element as a
+            // placeholder, and let the view render the root in full.
+            this.missingRoots.add(el.getAttribute(PHX_MAGIC_ID)!);
+            if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
+            this.deferAncestors(el.parentElement!);
+            return;
           }
 
           // phx-portal handling
@@ -320,7 +334,7 @@ export default class DOMPatch {
           if (DOM.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }
-          updates.push(el);
+          (placeholders.has(el) ? added : updates).push(el);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
           if (this.streamPatch.streamById.size) {
@@ -401,9 +415,9 @@ export default class DOMPatch {
             });
             return false;
           }
-          if (DOM.isPhxUpdate(toEl, phxUpdate, [PHX_STREAM])) {
+          const hasNewItems =
+            DOM.isPhxUpdate(toEl, phxUpdate, [PHX_STREAM]) &&
             this.streamPatch.patchContainer(fromEl, toEl, isJoinPatch);
-          }
 
           // nested view handling
           if (DOM.isPhxChild(toEl)) {
@@ -468,8 +482,12 @@ export default class DOMPatch {
             }
             DOM.syncAttrsToProps(toEl);
             DOM.applyStickyOperations(toEl);
+            if (this.skipCIDSibling(fromEl)) placeholders.add(fromEl);
             this.trackBeforeUpdated(fromEl, toEl);
-            return true;
+            // Morphdom indexes the keys of an element that we return. It does
+            // not know the items that moved here from outside of the subtree
+            // it patches, and would add them a second time.
+            return hasNewItems ? fromEl : true;
           }
         },
       };
@@ -690,41 +708,7 @@ export default class DOMPatch {
   // A lock or a missing portal target blocked the update. Keep the affected
   // roots, nodes moving into the subtree and pending stream changes for retry.
   private deferContent(fromEl: Element, toEl: Element) {
-    // Find everything around the locked element that must render again after the
-    // lock clears.
-    //
-    // - Roots: their templates can set attributes on the locked element. For
-    //   example, m1 must render again to update the button's class.
-    //
-    //       <div data-phx-id="m1">
-    //         <button class={@class} data-phx-ref-lock="1">Save</button>
-    //       </div>
-    //
-    // - Stream items: Rendered must keep their content for the next patch, because
-    //   the tree has no other copy.
-    //
-    // Stop at the nearest component, as it renders everything inside of it. A full
-    // render may not reach it, see View.patchUnappliedComponents(). Also stop at
-    // the container of the LiveView, as it can be nested in another one.
-    const selector = [
-      PHX_MAGIC_ID,
-      PHX_STREAM_REF,
-      PHX_TELEPORTED_SRC,
-      PHX_SESSION,
-    ]
-      .map((attr) => `[${attr}]`)
-      .join(", ");
-    let el = fromEl.closest(selector);
-    while (el && !el.hasAttribute(PHX_SESSION)) {
-      const magicID = el.getAttribute(PHX_MAGIC_ID);
-      if (magicID) this.deferredIDs.add(magicID);
-      if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
-      if (el.hasAttribute(PHX_COMPONENT)) break;
-      // Portal content renders in a separate tree. Continue at its <template>.
-      const src = el.getAttribute(PHX_TELEPORTED_SRC);
-      const parent = src ? document.getElementById(src) : el.parentElement;
-      el = parent && parent.closest(selector);
-    }
+    this.deferAncestors(fromEl);
     // Collect IDs from the new subtree, including the locked element itself.
     //
     // - Magic IDs: Rendered decides for each root on its own whether to skip it.
@@ -745,6 +729,44 @@ export default class DOMPatch {
       });
     };
     visit(toEl);
+  }
+
+  // The patch did not apply the content of the given element. Find everything
+  // around it that must render again.
+  //
+  // - Roots: their templates can set attributes on a locked element. For example,
+  //   m1 must render again to update the button's class.
+  //
+  //       <div data-phx-id="m1">
+  //         <button class={@class} data-phx-ref-lock="1">Save</button>
+  //       </div>
+  //
+  // - Stream items: Rendered must keep their content for the next patch, because
+  //   the tree has no other copy.
+  //
+  // Stop at the nearest component, as it renders everything inside of it. A full
+  // render may not reach it, see View.patchUnappliedComponents(). Also stop at
+  // the container of the LiveView, as it can be nested in another one.
+  private deferAncestors(start: Element) {
+    const selector = [
+      PHX_MAGIC_ID,
+      PHX_STREAM_REF,
+      PHX_TELEPORTED_SRC,
+      PHX_SESSION,
+    ]
+      .map((attr) => `[${attr}]`)
+      .join(", ");
+    let el = start.closest(selector);
+    while (el && !el.hasAttribute(PHX_SESSION)) {
+      const magicID = el.getAttribute(PHX_MAGIC_ID);
+      if (magicID) this.deferredIDs.add(magicID);
+      if (el.hasAttribute(PHX_STREAM_REF)) this.streamPatch.deferItem(el);
+      if (el.hasAttribute(PHX_COMPONENT)) break;
+      // Portal content renders in a separate tree. Continue at its <template>.
+      const src = el.getAttribute(PHX_TELEPORTED_SRC);
+      const parent = src ? document.getElementById(src) : el.parentElement;
+      el = parent && parent.closest(selector);
+    }
   }
 
   // Keep nodes moving into a locked subtree or a portal that patches later.

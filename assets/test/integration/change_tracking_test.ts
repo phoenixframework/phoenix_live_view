@@ -107,4 +107,114 @@ describe("applied roots", () => {
     );
     expect(root.querySelector("#inside")?.textContent).toBe("hello");
   });
+
+  // The server omits an unchanged component from the diff. The patch of the new
+  // parent can't find its element, as it is still inside of the old parent.
+  describe.each([
+    ["first", "a", "b"],
+    ["last", "b", "a"],
+  ])("move a component to the %s parent component", (_name, to, from) => {
+    const cids = { a: 1, b: 2 };
+    const card = () => ({ 0: 3, s: ["", ""] });
+    const parent = (id: string) => ({
+      0: id === from ? card() : "",
+      s: [`<div id="${id}">`, "</div>"],
+      r: 1,
+    });
+    const add = () => view.update({ c: { [cids[to]]: { 0: card() } } }, []);
+    const remove = () => view.update({ c: { [cids[from]]: { 0: "" } } }, []);
+    const text = (id: string) => root.querySelector(`#${id}`)!.textContent;
+
+    beforeEach(() => {
+      view.update(
+        {
+          0: 1,
+          1: 2,
+          s: ["<main>", "", "</main>"],
+          c: {
+            1: parent("a"),
+            2: parent("b"),
+            3: {
+              0: "text",
+              1: name(" function", 'class="name"'),
+              2: 4,
+              s: ['<div id="card">', "", "", "</div>"],
+              r: 1,
+            },
+            4: name(" nested", 'id="nested"'),
+          },
+        },
+        [],
+      );
+    });
+
+    test("if the new parent updates first", () => {
+      add();
+      remove();
+      expect(text(to)).toBe("text function nested");
+      expect(text(from)).toBe("");
+      expect(root.querySelector("[data-phx-skip]")).toBeNull();
+      view.update({ c: { 3: { 0: "new" } } }, []);
+      expect(text(to)).toBe("new function nested");
+    });
+
+    test("if the old parent updates first", () => {
+      remove();
+      add();
+      expect(text(to)).toBe("text function nested");
+      expect(text(from)).toBe("");
+    });
+
+    test("if an ack shows it in the new parent first", () => {
+      const ref = view.ref;
+      const el = root.querySelector(`#${to}`)!;
+      view.putRef([{ el, lock: true, loading: true }], "event", "click");
+      add();
+      expect(text(to)).toBe("");
+      view.undoRefs(ref, "event");
+      remove();
+      expect(text(to)).toBe("text function nested");
+      expect(text(from)).toBe("");
+      expect(root.querySelector("[data-phx-skip]")).toBeNull();
+    });
+  });
+
+  test("run callbacks of a moved component once its content is there", () => {
+    const calls: string[] = [];
+    const log = (event: string) =>
+      function (this: any) {
+        calls.push(`${event} ${this.el.textContent}`);
+      };
+    (socket as any).hooks = {
+      Hook: {
+        mounted: log("mounted"),
+        updated: log("updated"),
+        destroyed: log("destroyed"),
+      },
+    };
+    const parent = (id: string, card: any) => ({
+      0: card,
+      s: [`<div id="${id}">`, "</div>"],
+      r: 1,
+    });
+    const card = () => ({ 0: 3, s: ["", ""] });
+    view.update(
+      {
+        0: 1,
+        1: 2,
+        s: ["", "", ""],
+        c: {
+          1: parent("a", ""),
+          2: parent("b", card()),
+          3: name("text", 'id="card" phx-hook="Hook"'),
+        },
+      },
+      [],
+    );
+    expect(calls).toEqual(["mounted text"]);
+    view.update({ c: { 1: { 0: card() } } }, []);
+    expect(calls).toEqual(["mounted text", "mounted text"]);
+    view.update({ c: { 2: { 0: "" } } }, []);
+    expect(calls).toEqual(["mounted text", "mounted text", "destroyed text"]);
+  });
 });

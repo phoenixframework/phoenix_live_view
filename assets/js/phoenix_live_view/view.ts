@@ -1013,9 +1013,7 @@ export default class View {
     let phxChildrenAdded = false;
     const patchAll = () => {
       this.liveSocket.time("full patch complete", () => {
-        const [html, streams] = this.renderContainer("update");
-        const patch = new DOMPatch(this, this.el, html, streams, null);
-        if (this.performPatch(patch, true)) phxChildrenAdded = true;
+        if (this.renderAndPatch(null)) phxChildrenAdded = true;
       });
     };
 
@@ -1138,10 +1136,28 @@ export default class View {
       this.deferComponent(cid);
       return false;
     }
-    const { buffer: html, streams } = this.rendered!.componentToString(cid);
-    const patch = new DOMPatch(this, this.el, html, streams, cid);
-    const childrenAdded = this.performPatch(patch, true);
-    return childrenAdded;
+    return this.renderAndPatch(cid);
+  }
+
+  /** Render and patch one component, or the whole view if `cid` is null. */
+  private renderAndPatch(cid: number | null): boolean {
+    const perform = () => {
+      let html, streams;
+      if (cid === null) {
+        [html, streams] = this.renderContainer("update");
+      } else {
+        ({ buffer: html, streams } = this.rendered!.componentToString(cid));
+      }
+      const patch = new DOMPatch(this, this.el, html, streams, cid);
+      return { patch, childrenAdded: this.performPatch(patch, true) };
+    };
+    const { patch, childrenAdded } = perform();
+    if (patch.missingRoots.size === 0) return childrenAdded;
+    // The patch skipped roots that it could not find. Render them in full. They
+    // can be inside of a component that this render does not reach.
+    this.rendered!.resetMissing(patch.missingRoots);
+    const results = [perform().childrenAdded, this.patchUnappliedComponents()];
+    return childrenAdded || results.includes(true);
   }
 
   // Render without patching to store the component's stream changes before the next
@@ -2561,12 +2577,10 @@ export default class View {
         },
         onBlocked,
       );
-    } else if (
-      !(
-        formEl.hasAttribute(PHX_REF_SRC) &&
-        formEl.classList.contains("phx-submit-loading")
-      )
-    ) {
+    } else if (!(
+      formEl.hasAttribute(PHX_REF_SRC) &&
+      formEl.classList.contains("phx-submit-loading")
+    )) {
       const meta = this.extractMeta(formEl, {}, opts.value);
       const formData = this.serializeForm(formEl, { submitter });
       this.pushWithReply(refGenerator, "event", {
