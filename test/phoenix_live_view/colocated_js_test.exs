@@ -219,6 +219,24 @@ defmodule Phoenix.LiveView.ColocatedJSTest do
     assert File.read!(manifest) == "export const hooks = {};\nexport default {};"
   end
 
+  test "keeps an unchanged manifest in place and removes outdated manifests" do
+    target = Path.join(Mix.Project.build_path(), "phoenix-colocated/phoenix_live_view")
+    manifest = Path.join(target, "index.js")
+    outdated = Path.join(target, "outdated.js")
+
+    Phoenix.LiveView.ColocatedAssets.compile()
+    File.write!(outdated, "export default {};")
+    %File.Stat{inode: inode} = File.stat!(manifest)
+
+    Phoenix.LiveView.ColocatedAssets.compile()
+
+    # the manifest was neither removed nor rewritten, so a bundler that
+    # watches it never sees it missing
+    assert %File.Stat{inode: ^inode} = File.stat!(manifest)
+    refute File.exists?(outdated)
+    refute File.exists?(manifest <> ".tmp")
+  end
+
   describe "node_modules symlink" do
     @node_modules Path.expand("../../assets/node_modules", __DIR__)
     @symlink Path.join(
