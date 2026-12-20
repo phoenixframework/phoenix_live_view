@@ -13,7 +13,7 @@ defmodule Phoenix.LiveView.ColocatedAssets do
     defstruct [:filename, :data, :callback, :component]
   end
 
-  @callback build_manifests(colocated :: list(t())) :: list({binary(), binary()})
+  @callback build_manifests(colocated :: list(t())) :: list({binary(), iodata()})
 
   @doc """
   Extracts content into the colocated directory.
@@ -83,12 +83,15 @@ defmodule Phoenix.LiveView.ColocatedAssets do
   end
 
   defp write_manifest!(path, content) do
+    # build_manifests/1 may return iodata
+    content = IO.iodata_to_binary(content)
+
     case File.read(path) do
       {:ok, ^content} ->
         :ok
 
       _ ->
-        tmp_path = path <> ".tmp"
+        tmp_path = "#{path}.#{System.pid()}.tmp"
         File.write!(tmp_path, content)
         File.rename!(tmp_path, path)
     end
