@@ -240,13 +240,15 @@ defmodule Phoenix.LiveView.ColocatedJSTest do
     Phoenix.LiveView.ColocatedAssets.compile()
     assert File.read!(manifest) =~ "my-script"
     File.write!(outdated, "export default {};")
-    %File.Stat{inode: inode} = File.stat!(manifest)
+    # a rewrite of the manifest would reset its modification time
+    mtime = {{2020, 1, 1}, {0, 0, 0}}
+    File.touch!(manifest, mtime)
 
     Phoenix.LiveView.ColocatedAssets.compile()
 
     # the manifest was neither removed nor rewritten, so a bundler that
     # watches it never sees it missing
-    assert %File.Stat{inode: ^inode} = File.stat!(manifest)
+    assert %File.Stat{mtime: ^mtime} = File.stat!(manifest)
     refute File.exists?(outdated)
     assert Path.wildcard(Path.join(target, "*.tmp")) == []
   after
