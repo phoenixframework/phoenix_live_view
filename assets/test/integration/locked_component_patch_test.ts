@@ -125,61 +125,91 @@ describe("component patches inside nested locks", () => {
 
   // A child acked before its locked ancestor is patched by the ancestor's
   // clone, which still holds the child's loading state.
-  test.each([
-    ["change", "readonly", (el: HTMLInputElement) => el.readOnly],
-    ["submit", "disabled", (el: HTMLInputElement) => el.disabled],
-  ])(
-    "clears the loading state of an input acked before its form (%s)",
-    (eventType, attr, isRestricted) => {
-      const html =
-        '<form id="form"><input id="first" name="first"><input id="second" name="second"></form>';
-      socket = new LiveSocket("/live", Socket);
-      const root = rootContainer(html);
-      root.setAttribute("data-phx-session", "session");
-      const view = simulateJoinedView(root, socket);
-      const form: HTMLFormElement = root.querySelector("#form")!;
-      const first: HTMLInputElement = root.querySelector("#first")!;
-      const second: HTMLInputElement = root.querySelector("#second")!;
-      const push = (...els: Element[]) =>
-        view.putRef(
-          els.map((el) => ({ el, lock: true, loading: true })),
-          "event",
-          eventType,
-        );
-      const patch = (value: string) =>
-        view.performPatch(
-          new DOMPatch(
-            view,
-            root,
-            `<div id="root">${html.replace('name="first"', `name="first" data-value="${value}"`)}</div>`,
-            new Set(),
-            null,
-          ),
-          false,
-        );
+  test("clears the loading state of an input acked before its form", () => {
+    const html = '<form id="form"><input id="first"><input id="second"></form>';
+    socket = new LiveSocket("/live", Socket);
+    const root = rootContainer(html);
+    root.setAttribute("data-phx-session", "session");
+    const view = simulateJoinedView(root, socket);
+    const push = (...ids: string[]) =>
+      view.putRef(
+        ids.map((id) => ({
+          el: root.querySelector(`#${id}`)!,
+          lock: true,
+          loading: true,
+        })),
+        "event",
+        "change",
+      );
+    const patch = (value: string) =>
+      view.performPatch(
+        new DOMPatch(
+          view,
+          root,
+          `<div id="root">${html.replace('id="first"', `id="first" data-value="${value}"`)}</div>`,
+          new Set(),
+          null,
+        ),
+        false,
+      );
 
-      // as View.disableForm does for the inputs of a submitted form
-      first.setAttribute(`data-phx-${attr}`, "false");
-      first.setAttribute(attr, "");
-      push(first, form);
-      patch("before ack");
-      push(second, form);
+    push("first", "form");
+    push("second", "form");
+    patch("before ack");
+    view.undoRefs(0, "event");
+    patch("after ack");
+    view.undoRefs(1, "event");
 
-      view.undoRefs(0, "event");
-      expect(isRestricted(first)).toBe(false);
-      patch("after ack");
-      view.undoRefs(1, "event");
+    expect(root.innerHTML).toBe(
+      '<form id="form"><input id="first" data-value="after ack"><input id="second"></form>',
+    );
+  });
 
-      expect(first.getAttribute("data-value")).toBe("after ack");
-      expect(isRestricted(first)).toBe(false);
-      for (const el of [form, first, second]) {
-        expect(el.className).toBe("");
-        expect(
-          el.getAttributeNames().filter((n) => n.startsWith("data-phx-")),
-        ).toEqual([]);
-      }
-    },
-  );
+  test("restores a submitted form's inputs acked before the form's own lock", () => {
+    const html =
+      '<form id="form"><input id="text"><input id="toggle" type="checkbox"><button id="save" phx-disable-with="Saving">Save</button></form>';
+    socket = new LiveSocket("/live", Socket);
+    const root = rootContainer(html);
+    root.setAttribute("data-phx-session", "session");
+    const view = simulateJoinedView(root, socket);
+    const form: HTMLFormElement = root.querySelector("#form")!;
+    const toggle: HTMLInputElement = root.querySelector("#toggle")!;
+    const text: HTMLInputElement = root.querySelector("#text")!;
+    const save: HTMLButtonElement = root.querySelector("#save")!;
+
+    view.disableForm(form, "save", { form });
+    expect([text.readOnly, save.disabled]).toEqual([true, true]);
+    view.putRef(
+      [toggle, form].map((el) => ({ el, lock: true, loading: true })),
+      "validate",
+      "change",
+    );
+    // the reply to the submit leaves these elements unchanged, so their clones
+    // keep the attributes set while submitting
+    view.performPatch(
+      new DOMPatch(
+        view,
+        root,
+        '<div id="root"><form id="form"><input id="text" data-phx-skip><input id="toggle" type="checkbox"><button id="save" data-phx-skip></button></form></div>',
+        new Set(),
+        null,
+      ),
+      false,
+    );
+
+    view.undoRefs(0, "save");
+    expect([text.readOnly, save.disabled]).toEqual([false, false]);
+    view.undoRefs(1, "validate");
+
+    expect([text.readOnly, save.disabled]).toEqual([false, false]);
+    expect(save.textContent).toBe("Save");
+    for (const el of [form, text, toggle, save]) {
+      expect(el.className).toBe("");
+      expect(
+        el.getAttributeNames().filter((name) => name.startsWith("data-phx-")),
+      ).toEqual([]);
+    }
+  });
 
   test("keeps a newer loading state when an ancestor is unlocked", () => {
     const html =
