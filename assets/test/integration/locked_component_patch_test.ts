@@ -116,8 +116,97 @@ describe("component patches inside nested locks", () => {
           view.undoRefs(1, "hold");
           expect(component.textContent).toBe("new");
           expect(root.querySelector("[data-phx-ref-lock]")).toBeNull();
+          expect(root.querySelector("[data-phx-ref-loading]")).toBeNull();
+          expect(root.querySelector(".phx-click-loading")).toBeNull();
         },
       );
     }
   }
+
+  // A child acked before its locked ancestor is patched by the ancestor's
+  // clone, which still holds the child's loading state.
+  test.each([
+    ["change", "readonly", (el: HTMLInputElement) => el.readOnly],
+    ["submit", "disabled", (el: HTMLInputElement) => el.disabled],
+  ])(
+    "clears the loading state of an input acked before its form (%s)",
+    (eventType, attr, isRestricted) => {
+      const html =
+        '<form id="form"><input id="first" name="first"><input id="second" name="second"></form>';
+      socket = new LiveSocket("/live", Socket);
+      const root = rootContainer(html);
+      root.setAttribute("data-phx-session", "session");
+      const view = simulateJoinedView(root, socket);
+      const form: HTMLFormElement = root.querySelector("#form")!;
+      const first: HTMLInputElement = root.querySelector("#first")!;
+      const second: HTMLInputElement = root.querySelector("#second")!;
+      const push = (...els: Element[]) =>
+        view.putRef(
+          els.map((el) => ({ el, lock: true, loading: true })),
+          "event",
+          eventType,
+        );
+      const patch = (value: string) =>
+        view.performPatch(
+          new DOMPatch(
+            view,
+            root,
+            `<div id="root">${html.replace('name="first"', `name="first" data-value="${value}"`)}</div>`,
+            new Set(),
+            null,
+          ),
+          false,
+        );
+
+      // as View.disableForm does for the inputs of a submitted form
+      first.setAttribute(`data-phx-${attr}`, "false");
+      first.setAttribute(attr, "");
+      push(first, form);
+      patch("before ack");
+      push(second, form);
+
+      view.undoRefs(0, "event");
+      expect(isRestricted(first)).toBe(false);
+      patch("after ack");
+      view.undoRefs(1, "event");
+
+      expect(first.getAttribute("data-value")).toBe("after ack");
+      expect(isRestricted(first)).toBe(false);
+      for (const el of [form, first, second]) {
+        expect(el.className).toBe("");
+        expect(
+          el.getAttributeNames().filter((n) => n.startsWith("data-phx-")),
+        ).toEqual([]);
+      }
+    },
+  );
+
+  test("keeps a newer loading state when an ancestor is unlocked", () => {
+    const html =
+      '<div id="outer"><form id="form"><input id="input"></form></div>';
+    socket = new LiveSocket("/live", Socket);
+    const root = rootContainer(html);
+    root.setAttribute("data-phx-session", "session");
+    const view = simulateJoinedView(root, socket);
+    const outer = root.querySelector("#outer")!;
+    const form = root.querySelector("#form")!;
+
+    view.putRef([{ el: form, lock: true, loading: true }], "event", "change");
+    view.putRef([{ el: outer, lock: true, loading: true }], "event", "click");
+    view.performPatch(
+      new DOMPatch(view, root, `<div id="root">${html}</div>`, new Set(), null),
+      false,
+    );
+    view.undoRefs(0, "event");
+    view.putRef([{ el: form, lock: false, loading: true }], "event", "submit");
+
+    view.undoRefs(1, "event");
+    expect(form.getAttribute("data-phx-ref-loading")).toBe("2");
+    expect(form.classList.contains("phx-submit-loading")).toBe(true);
+
+    view.undoRefs(2, "event");
+    expect(root.querySelector("[data-phx-ref-src]")).toBeNull();
+    expect(root.querySelector("[data-phx-ref-loading]")).toBeNull();
+    expect(form.className).toBe("");
+  });
 });

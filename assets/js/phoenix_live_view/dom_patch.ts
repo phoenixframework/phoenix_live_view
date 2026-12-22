@@ -11,6 +11,7 @@ import {
   PHX_PATCH_FOCUSED,
   PHX_REF_SRC,
   PHX_REF_LOCK,
+  PHX_REF_LOADING,
   PHX_STREAM,
   PHX_STREAM_REF,
   PHX_VIEWPORT_TOP,
@@ -872,11 +873,20 @@ export default class DOMPatch {
 
     DOM.putPrivate(fromEl, PHX_REF_LOCK, DOM.private(toEl, PHX_REF_LOCK));
     // The child may already have been unlocked in the live DOM while its
-    // ancestor remained locked. Restore only the clone's lock bookkeeping so
+    // ancestor remained locked. Restore only the clone's ref bookkeeping so
     // undoElRef still visits it and reconciles its deferred subtree.
     if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
       fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
       fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
+      // The nested clone also carries the loading state, which undoElRef only
+      // undoes if the live element has the loading ref. A newer loading ref on
+      // fromEl has already been copied to toEl by syncPendingAttrs.
+      if (toEl.hasAttribute(PHX_REF_LOADING)) {
+        fromEl.setAttribute(
+          PHX_REF_LOADING,
+          toEl.getAttribute(PHX_REF_LOADING),
+        );
+      }
     }
     return true;
   }
