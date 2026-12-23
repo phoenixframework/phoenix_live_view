@@ -49,7 +49,7 @@ export default class DOMPatch {
   private html: string | Node;
   private streams: Stream;
   private streamInserts: Record<string, any>;
-  private streamComponentRestore: Record<string, any>;
+  private streamComponentRestore = new Map<string, Element>();
   private targetCID: number | null;
   private pendingRemoves: any[];
   private phxRemove: string;
@@ -78,7 +78,6 @@ export default class DOMPatch {
     this.html = html;
     this.streams = streams;
     this.streamInserts = {};
-    this.streamComponentRestore = {};
     this.targetCID = targetCID;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
@@ -239,22 +238,32 @@ export default class DOMPatch {
           // don't add update_only nodes if they did not already exist
           if (
             this.getStreamInsert(el)?.updateOnly &&
-            !this.streamComponentRestore[el.id]
+            !this.streamComponentRestore.has(el.id)
           ) {
             return false;
           }
 
           DOM.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
 
-          let morphedEl = el;
-          // this is a stream item that was kept on reset, recursively morph it
-          if (this.streamComponentRestore[el.id]) {
-            morphedEl = this.streamComponentRestore[el.id];
-            delete this.streamComponentRestore[el.id];
-            morph(morphedEl, el, true);
+          // Recursively morph stream items that were kept on reset/delete.
+          const restore = (el: Element): Element => {
+            const kept = this.streamComponentRestore.get(el.id);
+            if (!kept) return el;
+            this.streamComponentRestore.delete(el.id);
+            return morph(kept, el, true) as Element;
+          };
+          // An item can also move into a newly added stream container in the same diff.
+          if (this.streamComponentRestore.size && el.firstElementChild) {
+            el.querySelectorAll("[id]").forEach((item) => {
+              if (
+                this.streamComponentRestore.has(item.id) &&
+                el.contains(item)
+              ) {
+                item.replaceWith(restore(item));
+              }
+            });
           }
-
-          return morphedEl;
+          return restore(el);
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
@@ -488,16 +497,19 @@ export default class DOMPatch {
         },
       };
 
-      morphdom(targetContainer, source, morphCallbacks);
+      return morphdom(targetContainer, source, morphCallbacks);
     };
 
     this.trackBeforeUpdated(container, container);
 
     liveSocket.time("morphdom", () => {
-      this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
+      this.streams.forEach(([ref, inserts, , reset]) => {
         inserts.forEach(([key, streamAt, limit, updateOnly]) => {
           this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
         });
+      });
+      // an item can move to a stream that comes later
+      this.streams.forEach(([ref, , deleteIds, reset]) => {
         if (reset !== undefined) {
           DOM.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
             this.removeStreamChildElement(child);
@@ -539,6 +551,9 @@ export default class DOMPatch {
         copy.forEach((callback) => callback());
         teleportCount++;
       }
+
+      // the server did not render these items again
+      this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
 
       // check for any teleported elements that are not in the view any more
       // and remove them
@@ -669,7 +684,7 @@ export default class DOMPatch {
     // we need to store the node if it is actually re-added in the same patch
     // we do NOT want to execute phx-remove, we do NOT want to call onNodeDiscarded
     if (this.streamInserts[child.id]) {
-      this.streamComponentRestore[child.id] = child;
+      this.streamComponentRestore.set(child.id, child);
       child.remove();
     } else {
       // only remove the element now if it has no phx-remove binding
