@@ -19,7 +19,6 @@ import {
 } from "phoenix_live_view/constants";
 
 import {
-  tag,
   simulateJoinedView,
   stubChannel,
   rootContainer,
@@ -3184,64 +3183,6 @@ describe("View + Component", function () {
   });
 
   describe("undoRefs", () => {
-    test.each([
-      [0, 0, false, true],
-      [0, 1, false, true],
-      [1, 0, false, true],
-      [0, 0, true, true],
-      [0, 1, true, true],
-      [1, 0, true, true],
-      [0, 0, false, false],
-      [0, 1, false, false],
-      [1, 0, false, false],
-    ] as const)(
-      "nested clones reconcile once (parent %i, child %i, opt-in %s, focused %s)",
-      (parentRef, childRef, patchFocused, focused) => {
-        const liveSocket = new LiveSocket("/live", Socket);
-        const el = rootContainer(
-          '<form id="form"><input id="input" value="initial" phx-patch-focused /></form>',
-        );
-        const view = simulateJoinedView(el, liveSocket);
-        const form = el.querySelector("form")!;
-        const input = el.querySelector("input")!;
-        for (const [node, ref] of [
-          [form, parentRef],
-          [input, childRef],
-        ] as const) {
-          node.setAttribute("data-phx-ref-src", el.id);
-          node.setAttribute("data-phx-ref-lock", String(ref));
-          node.setAttribute("data-phx-ref-loading", String(ref));
-        }
-        input.value = "si";
-        const formClone = form.cloneNode(true) as HTMLFormElement;
-        const outerInput = formClone.querySelector("input")!;
-        const nestedInput = outerInput.cloneNode(true) as HTMLInputElement;
-        nestedInput.value = "server";
-        if (!patchFocused) nestedInput.removeAttribute("phx-patch-focused");
-        DOM.putPrivate(outerInput, "data-phx-ref-lock", nestedInput);
-        DOM.putPrivate(form, "data-phx-ref-lock", formClone);
-        input.value = "silk";
-        if (focused) input.focus();
-        else input.blur();
-        const values: string[] = [];
-        const original = view.undoElRef.bind(view);
-        view.undoElRef = (...args) => {
-          const result = original(...args);
-          values.push(input.value);
-          return result;
-        };
-
-        view.undoRefs(Math.min(parentRef, childRef), "q");
-        view.undoRefs(Math.max(parentRef, childRef), "q");
-
-        expect(input.value).toBe(focused && !patchFocused ? "silk" : "server");
-        expect(values).not.toContain("si");
-        expect(input.hasAttribute("phx-patch-focused")).toBe(patchFocused);
-        expect(el.querySelector("[data-phx-ref-lock]")).toBeNull();
-        expect(DOM.private(input, "data-phx-ref-lock")).toBeUndefined();
-      },
-    );
-
     test("restores phx specific attributes awaiting a ref", () => {
       const content = `
         <span data-phx-ref-loading="1" data-phx-ref-src="root"></span>
@@ -3281,74 +3222,6 @@ describe("View + Component", function () {
         </form>
       `.trim(),
       );
-    });
-
-    test("replaces any previous applied component", () => {
-      const liveSocket = new LiveSocket("/live", Socket);
-      const el = rootContainer("");
-
-      const fromEl = tag(
-        "span",
-        { "data-phx-ref-src": el.id, "data-phx-ref-lock": "1" },
-        "hello",
-      );
-      const toEl = tag("span", { class: "new" }, "world");
-
-      DOM.putPrivate(fromEl, "data-phx-ref-lock", toEl);
-
-      el.appendChild(fromEl);
-      const view = simulateJoinedView(el, liveSocket);
-
-      view.undoRefs(1, "");
-      expect(el.innerHTML).toBe('<span class="new">world</span>');
-    });
-
-    test("triggers beforeUpdate and updated hooks", () => {
-      global.document.body.innerHTML = "";
-      let beforeUpdate = false;
-      let updated = false;
-      const Hooks = {
-        MyHook: {
-          beforeUpdate() {
-            beforeUpdate = true;
-          },
-          updated() {
-            updated = true;
-          },
-        },
-      };
-      const liveSocket = new LiveSocket("/live", Socket, { hooks: Hooks });
-      const el = liveViewDOM();
-      const view = simulateJoinedView(el, liveSocket);
-      stubChannel(view);
-      view.onJoin({
-        rendered: { s: ['<span id="myhook" phx-hook="MyHook">Hello</span>'] },
-        liveview_version,
-      });
-
-      view.update(
-        {
-          s: [
-            '<span id="myhook" data-phx-ref-loading="1" data-phx-ref-lock="2" data-phx-ref-src="container" phx-hook="MyHook" class="phx-change-loading">Hello</span>',
-          ],
-        },
-        [],
-      );
-
-      const toEl = tag("span", { id: "myhook", "phx-hook": "MyHook" }, "world");
-      DOM.putPrivate(el.querySelector("#myhook"), "data-phx-ref-lock", toEl);
-
-      view.undoRefs(1, "");
-
-      expect(el.querySelector("#myhook")!.outerHTML).toBe(
-        '<span id="myhook" phx-hook="MyHook" data-phx-ref-src="container" data-phx-ref-lock="2" data-phx-ref-loading="1">Hello</span>',
-      );
-      view.undoRefs(2, "");
-      expect(el.querySelector("#myhook")!.outerHTML).toBe(
-        '<span id="myhook" phx-hook="MyHook">world</span>',
-      );
-      expect(beforeUpdate).toBe(true);
-      expect(updated).toBe(true);
     });
   });
 });
