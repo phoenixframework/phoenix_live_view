@@ -714,6 +714,11 @@ export default class LiveSocket {
     this.transitions.after(callback);
   }
 
+  /** @internal Like requestDOMUpdate, but runs before updates that already wait. */
+  requestNextDOMUpdate(callback) {
+    this.transitions.next(callback);
+  }
+
   /** @internal */
   asyncTransition(promise) {
     this.transitions.addAsyncTransition(promise);
@@ -1029,8 +1034,9 @@ export default class LiveSocket {
       JS.exec(e, "remove", el.getAttribute(removeAttr), view, el);
     });
     // remove the silenced listeners when transitions are done in case the element is re-used
-    // and call caller's callback as soon as we are done with transitions
-    this.requestDOMUpdate(() => {
+    // and call caller's callback as soon as we are done with transitions;
+    // updates that already wait can add the elements again, so they must run later
+    this.requestNextDOMUpdate(() => {
       elements.forEach((el) => {
         for (const event of this.boundEventNames) {
           el.removeEventListener(event, silenceEvents, true);
@@ -2114,6 +2120,7 @@ class TransitionSet {
   private transitions: Set<ReturnType<typeof setTimeout>>;
   private promises: Set<Promise<any>>;
   private pendingOps: Array<() => void>;
+  private nextOps: Array<() => void> = [];
 
   constructor() {
     this.transitions = new Set();
@@ -2135,6 +2142,15 @@ class TransitionSet {
       callback();
     } else {
       this.pushPendingOp(callback);
+    }
+  }
+
+  /** Like after, but runs before the other callbacks. */
+  next(callback) {
+    if (this.size() === 0) {
+      callback();
+    } else {
+      this.nextOps.push(callback);
     }
   }
 
@@ -2168,7 +2184,7 @@ class TransitionSet {
     if (this.size() > 0) {
       return;
     }
-    const op = this.pendingOps.shift();
+    const op = this.nextOps.shift() || this.pendingOps.shift();
     if (op) {
       op();
       this.flushPendingOps();

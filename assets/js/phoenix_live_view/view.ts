@@ -100,6 +100,8 @@ export default class View {
   isDead: boolean;
   root: View;
   portalElementIds: Set<string>;
+  // replies with a diff that was not applied yet
+  private waitingReplies = 0;
   private channel: Channel;
   private rendered: Rendered | null;
   private flash: string | null;
@@ -849,6 +851,11 @@ export default class View {
     // and bind the template root to this view,
     // otherwise the owner / target helpers don't work properly
     const rootEl = template.content.firstElementChild!;
+    // the phx-target of a form can match any attribute of the root
+    for (const attr of Array.from(this.el.attributes)) {
+      // setAttribute can throw for names like @click
+      rootEl.setAttributeNode(attr.cloneNode() as Attr);
+    }
     rootEl.id = this.id;
     rootEl.setAttribute(PHX_ROOT_ID, this.root.id);
     rootEl.setAttribute(PHX_SESSION, this.getSession());
@@ -884,14 +891,11 @@ export default class View {
     let formsRecovered = 0;
     formsToRecover.forEach(([oldForm, newForm]) => {
       this.pendingForms.add(newForm.id);
-      // it is important to use the firstElementChild of the template content
-      // because when traversing a documentFragment using parentNode, we won't ever arrive at
-      // the fragment; as the template is always a LiveView, we can be sure that there is only
-      // one child on the root level
       this.pushFormRecovery(
         oldForm,
         newForm,
-        template.content.firstElementChild!,
+        // targets are searched in it, and the root can be one of them
+        template.content,
         () => {
           this.pendingForms.delete(newForm.id);
           // we only call the callback once all forms have been recovered
@@ -994,9 +998,11 @@ export default class View {
     // Otherwise, patch entire LV container.
     if (this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
+        const hiddenCids: number[] = [];
         const parentCids = DOM.findExistingParentCIDs(
           this.id,
           this.rendered!.componentCIDs(diff),
+          (cid) => hiddenCids.push(cid),
         );
         parentCids.forEach((parentCID) => {
           if (
@@ -1008,6 +1014,11 @@ export default class View {
             phxChildrenAdded = true;
           }
         });
+        // The page never got the content of components that are still hidden, so
+        // we must not skip them when the server adds them.
+        hiddenCids
+          .filter((cid) => !this.findComponentOrClone(cid))
+          .forEach((cid) => this.rendered!.resetRender(cid));
       });
     } else if (!isEmpty(diff)) {
       this.liveSocket.time("full patch complete", () => {
@@ -1542,18 +1553,30 @@ export default class View {
             resolve({ type: "ok", resp: resp, reply: hookReply, ref });
           };
           if (resp.diff) {
+            this.waitingReplies++;
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
                 if (ref !== null) {
                   this.undoRefs(ref, payload.event);
                 }
-                this.update(diff, events);
-                finish(reply);
+                // releasing locks can start a transition, e.g. phx-remove
+                this.liveSocket.requestNextDOMUpdate(() => {
+                  this.waitingReplies--;
+                  this.update(diff, events);
+                  finish(reply);
+                });
               });
             });
           } else {
-            if (ref !== null) {
-              this.undoRefs(ref, payload.event);
+            const undo = () => {
+              if (ref !== null) this.undoRefs(ref, payload.event);
+            };
+            if (this.waitingReplies > 0) {
+              // Locks are released in the order of the replies. The caller must not
+              // wait for it, as the current transition can wait for the caller.
+              this.liveSocket.requestDOMUpdate(undo);
+            } else {
+              undo();
             }
             finish(null);
           }
@@ -2644,12 +2667,14 @@ export default class View {
     // in the case that there are multiple targets, we count the number of pending recovery events
     // and only call the callback once all events have been processed
     let pending = 0;
+    let hasTarget = false;
     // withinTargets(phxTarget, callback, dom, viewEl)
     this.withinTargets(
       phxTarget,
       (targetView, targetCtx) => {
         const cid = this.targetComponentID(newForm, targetCtx);
         pending++;
+        hasTarget = true;
         let e = new CustomEvent("phx:form-recovery", {
           detail: { sourceElement: oldForm },
         });
@@ -2671,6 +2696,8 @@ export default class View {
       },
       templateDom,
     );
+    // the join waits for the callback
+    if (!hasTarget) callback();
   }
 
   pushLinkPatch(e, href, targetEl, callback) {
