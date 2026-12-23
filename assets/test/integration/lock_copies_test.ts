@@ -5,7 +5,8 @@ import { isCopy } from "phoenix_live_view/lock_copies";
 import { version } from "../../../package.json";
 import { rootContainer, simulateJoinedView } from "../test_helpers";
 
-// Locked elements don't change until the server replies, see LockCopies.
+// Locked elements don't change until the server replies, see LockCopies. The random
+// sessions in test/locks cover moves of components and streams.
 describe("locked elements", () => {
   let socket: LiveSocket;
   let view: any;
