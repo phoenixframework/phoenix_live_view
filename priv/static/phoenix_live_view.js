@@ -2535,6 +2535,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   // js/phoenix_live_view/dom_patch.ts
   var DOMPatch = class {
     constructor(view, container, html, streams, targetCID, opts = {}) {
+      this.streamComponentRestore = /* @__PURE__ */ new Map();
       var _a;
       this.view = view;
       this.liveSocket = view.liveSocket;
@@ -2543,7 +2544,6 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       this.html = html;
       this.streams = streams;
       this.streamInserts = {};
-      this.streamComponentRestore = {};
       this.targetCID = targetCID;
       this.pendingRemoves = [];
       this.phxRemove = this.liveSocket.binding("remove");
@@ -2663,17 +2663,25 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             if (!(el instanceof Element)) {
               return el;
             }
-            if (((_a = this.getStreamInsert(el)) == null ? void 0 : _a.updateOnly) && !this.streamComponentRestore[el.id]) {
+            if (((_a = this.getStreamInsert(el)) == null ? void 0 : _a.updateOnly) && !this.streamComponentRestore.has(el.id)) {
               return false;
             }
             dom_default.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
-            let morphedEl = el;
-            if (this.streamComponentRestore[el.id]) {
-              morphedEl = this.streamComponentRestore[el.id];
-              delete this.streamComponentRestore[el.id];
-              morph(morphedEl, el, true);
+            const restore = (el2) => {
+              const kept = this.streamComponentRestore.get(el2.id);
+              if (!kept)
+                return el2;
+              this.streamComponentRestore.delete(el2.id);
+              return morph(kept, el2, true);
+            };
+            if (this.streamComponentRestore.size && el.firstElementChild) {
+              el.querySelectorAll("[id]").forEach((item) => {
+                if (this.streamComponentRestore.has(item.id) && el.contains(item)) {
+                  item.replaceWith(restore(item));
+                }
+              });
             }
-            return morphedEl;
+            return restore(el);
           },
           onNodeAdded: (el) => {
             if (!(el instanceof Element)) {
@@ -2832,14 +2840,16 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
             }
           }
         };
-        index_default(targetContainer2, source, morphCallbacks);
+        return index_default(targetContainer2, source, morphCallbacks);
       };
       this.trackBeforeUpdated(container, container);
       liveSocket.time("morphdom", () => {
-        this.streams.forEach(([ref, inserts, deleteIds, reset]) => {
+        this.streams.forEach(([ref, inserts, , reset]) => {
           inserts.forEach(([key, streamAt, limit, updateOnly]) => {
             this.streamInserts[key] = { ref, streamAt, limit, reset, updateOnly };
           });
+        });
+        this.streams.forEach(([ref, , deleteIds, reset]) => {
           if (reset !== void 0) {
             dom_default.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
               this.removeStreamChildElement(child);
@@ -2867,6 +2877,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
           copy.forEach((callback) => callback());
           teleportCount++;
         }
+        this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
         this.view.portalElementIds.forEach((id) => {
           const el = document.getElementById(id);
           if (el) {
@@ -2967,7 +2978,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         return;
       }
       if (this.streamInserts[child.id]) {
-        this.streamComponentRestore[child.id] = child;
+        this.streamComponentRestore.set(child.id, child);
         child.remove();
       } else {
         if (!this.maybePendingRemove(child)) {
