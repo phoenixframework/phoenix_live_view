@@ -851,6 +851,11 @@ export default class View {
     // and bind the template root to this view,
     // otherwise the owner / target helpers don't work properly
     const rootEl = template.content.firstElementChild!;
+    // the phx-target of a form can match any attribute of the root
+    for (const attr of Array.from(this.el.attributes)) {
+      // setAttribute can throw for names like @click
+      rootEl.setAttributeNode(attr.cloneNode() as Attr);
+    }
     rootEl.id = this.id;
     rootEl.setAttribute(PHX_ROOT_ID, this.root.id);
     rootEl.setAttribute(PHX_SESSION, this.getSession());
@@ -886,14 +891,11 @@ export default class View {
     let formsRecovered = 0;
     formsToRecover.forEach(([oldForm, newForm]) => {
       this.pendingForms.add(newForm.id);
-      // it is important to use the firstElementChild of the template content
-      // because when traversing a documentFragment using parentNode, we won't ever arrive at
-      // the fragment; as the template is always a LiveView, we can be sure that there is only
-      // one child on the root level
       this.pushFormRecovery(
         oldForm,
         newForm,
-        template.content.firstElementChild!,
+        // targets are searched in it, and the root can be one of them
+        template.content,
         () => {
           this.pendingForms.delete(newForm.id);
           // we only call the callback once all forms have been recovered
@@ -2665,12 +2667,14 @@ export default class View {
     // in the case that there are multiple targets, we count the number of pending recovery events
     // and only call the callback once all events have been processed
     let pending = 0;
+    let hasTarget = false;
     // withinTargets(phxTarget, callback, dom, viewEl)
     this.withinTargets(
       phxTarget,
       (targetView, targetCtx) => {
         const cid = this.targetComponentID(newForm, targetCtx);
         pending++;
+        hasTarget = true;
         let e = new CustomEvent("phx:form-recovery", {
           detail: { sourceElement: oldForm },
         });
@@ -2692,6 +2696,8 @@ export default class View {
       },
       templateDom,
     );
+    // the join waits for the callback
+    if (!hasTarget) callback();
   }
 
   pushLinkPatch(e, href, targetEl, callback) {
