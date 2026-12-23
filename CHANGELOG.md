@@ -2,6 +2,7 @@
 
 ### Bug fixes
 
+- Fix empty LiveComponents that were updated while they were not on the page.
 - Handle replies in their order if one of them waits for a transition.
 - Keep elements that are added again while a `phx-remove` transition runs. Previously, they were removed when the transition ended.
 - Run `phx-remove` only once if the page updates during the transition.

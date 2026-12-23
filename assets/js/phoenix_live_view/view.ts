@@ -996,9 +996,11 @@ export default class View {
     // Otherwise, patch entire LV container.
     if (this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
+        const hiddenCids: number[] = [];
         const parentCids = DOM.findExistingParentCIDs(
           this.id,
           this.rendered!.componentCIDs(diff),
+          (cid) => hiddenCids.push(cid),
         );
         parentCids.forEach((parentCID) => {
           if (
@@ -1010,6 +1012,11 @@ export default class View {
             phxChildrenAdded = true;
           }
         });
+        // The page never got the content of components that are still hidden, so
+        // we must not skip them when the server adds them.
+        hiddenCids
+          .filter((cid) => !this.findComponentOrClone(cid))
+          .forEach((cid) => this.rendered!.resetRender(cid));
       });
     } else if (!isEmpty(diff)) {
       this.liveSocket.time("full patch complete", () => {
