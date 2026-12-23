@@ -595,14 +595,17 @@ var DOM = {
   findPhxChildren(el, parentId) {
     return this.all(el, `${PHX_VIEW_SELECTOR}[${PHX_PARENT_ID}="${parentId}"]`);
   },
-  findExistingParentCIDs(viewId, cids) {
+  findExistingParentCIDs(viewId, cids, onMissing) {
     const parentCids = /* @__PURE__ */ new Set();
     const childrenCids = /* @__PURE__ */ new Set();
     cids.forEach((cid) => {
-      this.all(
+      const parents = this.all(
         document,
         `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`
-      ).forEach((parent) => {
+      );
+      if (parents.length === 0)
+        onMissing?.(cid);
+      parents.forEach((parent) => {
         parentCids.add(cid);
         this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`).map((el) => parseInt(el.getAttribute(PHX_COMPONENT))).forEach((childCID) => childrenCids.add(childCID));
       });
@@ -819,9 +822,6 @@ var DOM = {
   },
   isChildOfAny(el, parents) {
     return !!parents.find((parent) => parent.contains(el));
-  },
-  firstPhxChild(el) {
-    return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
   },
   /** The teleported element with the ID. Another element can have it for a moment. */
   findTeleported(id) {
@@ -2765,7 +2765,7 @@ var DOMPatch = class {
             );
             if (teleportedEl?.getAttribute(PHX_TELEPORTED_SRC) === el.id) {
               teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded(teleportedEl);
+              this.discard(teleportedEl);
               this.view.dropPortalElementId(teleportedEl.id);
             }
           }
@@ -2911,8 +2911,8 @@ var DOMPatch = class {
           }
         }
       });
-      this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
-      this.removeUnusedPortals().forEach((el) => this.onNodeDiscarded(el));
+      this.streamComponentRestore.forEach((el) => this.discard(el));
+      this.removeUnusedPortals().forEach((el) => this.discard(el));
     });
     if (liveSocket.isDebugEnabled()) {
       detectDuplicateIds(reportError);
@@ -2986,9 +2986,22 @@ var DOMPatch = class {
     }
     this.trackAfterDiscarded(el);
   }
+  // Discards an element with everything in it, as morphdom only reports its own nodes.
+  discard(el) {
+    this.nestedViews(el).forEach((child) => this.onNodeDiscarded(child));
+    this.onNodeDiscarded(el);
+  }
+  nestedViews(el) {
+    return dom_default.all(el, `[${PHX_SESSION}]`).filter(
+      (child) => this.view.ownsElement(child) || dom_default.isPhxSticky(child) && this.view.ownsElement(child.parentNode)
+    );
+  }
   maybePendingRemove(node) {
+    if (dom_default.private(node, "removing"))
+      return true;
     if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
       this.pendingRemoves.push(node);
+      dom_default.putPrivate(node, "removing", true);
       return true;
     } else {
       return false;
@@ -3003,8 +3016,8 @@ var DOMPatch = class {
       child.remove();
     } else {
       if (!this.maybePendingRemove(child)) {
+        this.discard(child);
         child.remove();
-        this.onNodeDiscarded(child);
       }
     }
   }
@@ -3109,14 +3122,12 @@ var DOMPatch = class {
     if (pendingRemoves.length > 0) {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
-          const child = dom_default.firstPhxChild(el);
-          if (child) {
-            liveSocket.destroyViewByEl(child);
-          }
+          const views = dom_default.isPhxChild(el) || dom_default.isPhxSticky(el) ? [el] : this.nestedViews(el);
+          views.forEach((view) => liveSocket.destroyViewByEl(view));
           el.remove();
         });
         const portals = this.removeUnusedPortals();
-        portals.forEach((el) => this.onNodeDiscarded(el));
+        portals.forEach((el) => this.discard(el));
         this.trackAfterTransitionsDiscarded(pendingRemoves.concat(portals));
       });
     }
@@ -4790,11 +4801,9 @@ var prependFormDataKey = (key, prefix) => {
   return baseKey;
 };
 var View = class _View {
-  static closestView(el) {
-    const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
-    return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
-  }
   constructor(el, liveSocket, parentView, flash = null, liveReferer = null) {
+    // replies with a diff that was not applied yet
+    this.waitingReplies = 0;
     this.rendered = null;
     this.isDead = false;
     this.liveSocket = liveSocket;
@@ -4859,6 +4868,10 @@ var View = class _View {
       };
     });
     this.portalElementIds = /* @__PURE__ */ new Set();
+  }
+  static closestView(el) {
+    const liveViewEl = el.closest(PHX_VIEW_SELECTOR);
+    return liveViewEl ? dom_default.private(liveViewEl, "view") : null;
   }
   setHref(href) {
     this.href = href;
@@ -5353,6 +5366,9 @@ var View = class _View {
       );
     });
     const rootEl = template.content.firstElementChild;
+    for (const attr of Array.from(this.el.attributes)) {
+      rootEl.setAttributeNode(attr.cloneNode());
+    }
     rootEl.id = this.id;
     rootEl.setAttribute(PHX_ROOT_ID, this.root.id);
     rootEl.setAttribute(PHX_SESSION, this.getSession());
@@ -5377,7 +5393,8 @@ var View = class _View {
       this.pushFormRecovery(
         oldForm,
         newForm,
-        template.content.firstElementChild,
+        // targets are searched in it, and the root can be one of them
+        template.content,
         () => {
           this.pendingForms.delete(newForm.id);
           formsRecovered++;
@@ -5453,9 +5470,11 @@ var View = class _View {
     let phxChildrenAdded = false;
     if (this.rendered.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
+        const hiddenCids = [];
         const parentCids = dom_default.findExistingParentCIDs(
           this.id,
-          this.rendered.componentCIDs(diff)
+          this.rendered.componentCIDs(diff),
+          (cid) => hiddenCids.push(cid)
         );
         parentCids.forEach((parentCID) => {
           if (this.componentPatch(
@@ -5465,6 +5484,7 @@ var View = class _View {
             phxChildrenAdded = true;
           }
         });
+        hiddenCids.filter((cid) => !this.findComponentOrClone(cid)).forEach((cid) => this.rendered.resetRender(cid));
       });
     } else if (!isEmpty(diff)) {
       this.liveSocket.time("full patch complete", () => {
@@ -5906,18 +5926,28 @@ var View = class _View {
             resolve({ type: "ok", resp, reply: hookReply, ref });
           };
           if (resp.diff) {
+            this.waitingReplies++;
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
                 if (ref !== null) {
                   this.undoRefs(ref, payload.event);
                 }
-                this.update(diff, events);
-                finish(reply);
+                this.liveSocket.requestNextDOMUpdate(() => {
+                  this.waitingReplies--;
+                  this.update(diff, events);
+                  finish(reply);
+                });
               });
             });
           } else {
-            if (ref !== null) {
-              this.undoRefs(ref, payload.event);
+            const undo = () => {
+              if (ref !== null)
+                this.undoRefs(ref, payload.event);
+            };
+            if (this.waitingReplies > 0) {
+              this.liveSocket.requestDOMUpdate(undo);
+            } else {
+              undo();
             }
             finish(null);
           }
@@ -6801,11 +6831,13 @@ var View = class _View {
     );
     const input = inputs.find((el) => el.type !== "hidden") || inputs[0];
     let pending = 0;
+    let hasTarget = false;
     this.withinTargets(
       phxTarget,
       (targetView, targetCtx) => {
         const cid = this.targetComponentID(newForm, targetCtx);
         pending++;
+        hasTarget = true;
         let e = new CustomEvent("phx:form-recovery", {
           detail: { sourceElement: oldForm }
         });
@@ -6827,6 +6859,8 @@ var View = class _View {
       },
       templateDom
     );
+    if (!hasTarget)
+      callback();
   }
   pushLinkPatch(e, href, targetEl, callback) {
     href = resolveURL(href);
@@ -7306,6 +7340,10 @@ var LiveSocket = class {
   requestDOMUpdate(callback) {
     this.transitions.after(callback);
   }
+  /** @internal Like requestDOMUpdate, but runs before updates that already wait. */
+  requestNextDOMUpdate(callback) {
+    this.transitions.next(callback);
+  }
   /** @internal */
   asyncTransition(promise) {
     this.transitions.addAsyncTransition(promise);
@@ -7562,7 +7600,7 @@ var LiveSocket = class {
       const e = new CustomEvent("phx:exec", { detail: { sourceElement: el } });
       js_default.exec(e, "remove", el.getAttribute(removeAttr), view, el);
     });
-    this.requestDOMUpdate(() => {
+    this.requestNextDOMUpdate(() => {
       elements.forEach((el) => {
         for (const event of this.boundEventNames) {
           el.removeEventListener(event, silenceEvents, true);
@@ -8427,6 +8465,7 @@ var LiveSocket = class {
 };
 var TransitionSet = class {
   constructor() {
+    this.nextOps = [];
     this.transitions = /* @__PURE__ */ new Set();
     this.promises = /* @__PURE__ */ new Set();
     this.pendingOps = [];
@@ -8444,6 +8483,14 @@ var TransitionSet = class {
       callback();
     } else {
       this.pushPendingOp(callback);
+    }
+  }
+  /** Like after, but runs before the other callbacks. */
+  next(callback) {
+    if (this.size() === 0) {
+      callback();
+    } else {
+      this.nextOps.push(callback);
     }
   }
   addTransition(time, onStart, onDone) {
@@ -8472,7 +8519,7 @@ var TransitionSet = class {
     if (this.size() > 0) {
       return;
     }
-    const op = this.pendingOps.shift();
+    const op = this.nextOps.shift() || this.pendingOps.shift();
     if (op) {
       op();
       this.flushPendingOps();
