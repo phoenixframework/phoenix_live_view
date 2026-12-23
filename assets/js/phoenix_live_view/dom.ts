@@ -6,6 +6,7 @@ import {
   PHX_COMPONENT,
   PHX_VIEW_REF,
   PHX_TELEPORTED_REF,
+  PHX_TELEPORTED_SRC,
   PHX_HAS_FOCUSED,
   PHX_HAS_SUBMITTED,
   PHX_MAIN,
@@ -529,6 +530,25 @@ const DOM = {
 
   firstPhxChild(el) {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
+  },
+
+  /** The teleported element with the ID. Another element can have it for a moment. */
+  findTeleported(id: string): Element | null {
+    const el = document.getElementById(id);
+    if (!el || el.hasAttribute(PHX_TELEPORTED_SRC)) return el;
+    return document.querySelector(
+      `[id="${CSS.escape(id)}"][${PHX_TELEPORTED_SRC}]`,
+    );
+  },
+
+  /** The source of a portal with the ID. Another element can have it for a moment. */
+  findPortalTemplate(id: string): HTMLTemplateElement | null {
+    const el = document.getElementById(id);
+    if (!el) return null;
+    if (DOM.isPortalTemplate(el)) return el;
+    return document.querySelector(
+      `template[id="${CSS.escape(id)}"][${PHX_PORTAL}]`,
+    );
   },
 
   isPortalTemplate(el): el is HTMLTemplateElement {

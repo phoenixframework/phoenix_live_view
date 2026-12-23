@@ -30,9 +30,16 @@ import View from "./view";
 import LiveSocket from "./live_socket";
 
 type Stream = Set<any>;
+type Morph = (fromNode: Node, toNode: Node) => Node;
+type GetPendingRemoval = (node: Node) => Node | null;
 type MorphdomOptions = Parameters<typeof morphdom>[2] & {
   // morphdom's types are outdated
   onBeforeElUpdated: (fromEl: Element, toEl: Element) => boolean | Element;
+  indexInstead?: Map<Node, Node>;
+  onBeforeCleanup?: (
+    morph: Morph,
+    getPendingRemoval: GetPendingRemoval,
+  ) => void;
 };
 type BeforeUpdatedCallback = (fromEl: Element, toEl: Element) => void;
 type AfterAddedCallback = (el: Node) => void;
@@ -160,10 +167,9 @@ export default class DOMPatch {
     const updates: Array<Element> = [];
     const appendPrependUpdates: Array<DOMPostMorphRestorer> = [];
 
-    // as the portal target itself could be at the end of the DOM,
-    // it may not be present while morphing previous parts;
-    // therefore we apply all teleports after the morphing is done+
-    let portalCallbacks: Array<() => void> = [];
+    // Teleports run in onBeforeCleanup, after the rest of the DOM is morphed, so targets
+    // exist and morphdom's keyed-node index is shared.
+    let portalTemplates: Array<HTMLTemplateElement> = [];
 
     let externalFormTriggered: Element | null = null;
 
@@ -171,6 +177,7 @@ export default class DOMPatch {
       targetContainer,
       source,
       withChildren = this.withChildren,
+      options: Partial<MorphdomOptions> = {},
     ) => {
       const morphCallbacks: MorphdomOptions = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -275,7 +282,7 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
+            portalTemplates.push(el);
           }
 
           // hack to fix Safari handling of img srcset and video tags
@@ -339,10 +346,11 @@ export default class DOMPatch {
           if (DOM.isPortalTemplate(el)) {
             // if the portal template itself is removed, remove the teleported element as well;
             // we also perform a check after morphdom is finished to catch parent removals
-            const teleportedEl = document.getElementById(
+            const teleportedEl = DOM.findTeleported(
               el.content.firstElementChild?.id || "",
             );
-            if (teleportedEl) {
+            // another element can have its ID by now
+            if (teleportedEl?.getAttribute(PHX_TELEPORTED_SRC) === el.id) {
               teleportedEl.remove();
               morphCallbacks.onNodeDiscarded!(teleportedEl);
               this.view.dropPortalElementId(teleportedEl.id);
@@ -450,13 +458,14 @@ export default class DOMPatch {
 
           // phx-portal handling
           if (DOM.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            portalTemplates.push(toEl);
             // for the magicId optimization we need to ensure that the template contents
             // are properly updated as they are used when restoring a cloned tree
             // Note: we can't write fromEl.innerHTML = toEl.innerHTML because in Chrome
             // the HTML parser would drop nested forms, even when it should not.
             // https://issues.chromium.org/issues/490290430
             fromEl.content.replaceChildren(toEl.content.cloneNode(true));
+            fromEl.setAttribute(PHX_PORTAL, toEl.getAttribute(PHX_PORTAL));
             return false;
           }
 
@@ -497,7 +506,10 @@ export default class DOMPatch {
         },
       };
 
-      return morphdom(targetContainer, source, morphCallbacks);
+      return morphdom(targetContainer, source, {
+        ...morphCallbacks,
+        ...options,
+      });
     };
 
     this.trackBeforeUpdated(container, container);
@@ -540,37 +552,24 @@ export default class DOMPatch {
           });
       }
 
-      morph(targetContainer, html);
-
-      // normal patch complete, teleport elements now
-      // and handle nested teleportation up to depth 5
-      let teleportCount = 0;
-      while (portalCallbacks.length > 0 && teleportCount < 5) {
-        const copy = portalCallbacks.slice();
-        portalCallbacks = [];
-        copy.forEach((callback) => callback());
-        teleportCount++;
-      }
+      morph(targetContainer, html, this.withChildren, {
+        indexInstead: this.teleportedElements(),
+        onBeforeCleanup: (morph, getPendingRemoval) => {
+          // Teleport before morphdom discards unclaimed keyed nodes, so elements can move
+          // between portals and the rest of the page. Portals can be nested.
+          while (portalTemplates.length > 0) {
+            const templates = portalTemplates;
+            portalTemplates = [];
+            templates.forEach((el) =>
+              this.teleport(el, morph, getPendingRemoval),
+            );
+          }
+        },
+      });
 
       // the server did not render these items again
       this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
-
-      // check for any teleported elements that are not in the view any more
-      // and remove them
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
-          }
-        }
-      });
+      this.removeUnusedPortals().forEach((el) => this.onNodeDiscarded(el));
     });
 
     if (liveSocket.isDebugEnabled()) {
@@ -791,6 +790,26 @@ export default class DOMPatch {
     }
   }
 
+  // Removes teleported elements whose source is not in the view any more. They can
+  // contain the source of others.
+  private removeUnusedPortals(): Element[] {
+    const { view } = this;
+    const removed: Element[] = [];
+    let count: number;
+    do {
+      count = removed.length;
+      view.portalElementIds.forEach((id) => {
+        const el = DOM.findTeleported(id);
+        const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
+        if (!el || !srcId || DOM.findPortalTemplate(srcId)) return;
+        el.remove();
+        view.dropPortalElementId(id);
+        removed.push(el);
+      });
+    } while (removed.length > count);
+    return removed;
+  }
+
   private transitionPendingRemoves() {
     const { pendingRemoves, liveSocket } = this;
     if (pendingRemoves.length > 0) {
@@ -802,7 +821,10 @@ export default class DOMPatch {
           }
           el.remove();
         });
-        this.trackAfterTransitionsDiscarded(pendingRemoves);
+        // the elements can contain the source of portals
+        const portals = this.removeUnusedPortals();
+        portals.forEach((el) => this.onNodeDiscarded(el));
+        this.trackAfterTransitionsDiscarded(pendingRemoves.concat(portals));
       });
     }
   }
@@ -896,19 +918,41 @@ export default class DOMPatch {
     return true;
   }
 
-  private teleport(el, morph) {
-    const targetSelector = el.getAttribute(PHX_PORTAL);
-    const portalContainer = document.querySelector(targetSelector);
+  // Teleported elements belong to the same tree as their source, so elements can move
+  // between them and the rest of the view.
+  private teleportedElements(): Map<Node, Node> | undefined {
+    const { view } = this;
+    if (view.portalElementIds.size === 0) return;
+    const trees = new Map<Node, Node>();
+    view.portalElementIds.forEach((id) => {
+      const el = DOM.findTeleported(id);
+      const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
+      if (!el || !srcId) return;
+      const template = DOM.findPortalTemplate(srcId);
+      if (template) trees.set(template, el);
+    });
+    return trees;
+  }
+
+  private teleport(
+    el: HTMLTemplateElement,
+    morph: Morph,
+    getPendingRemoval: GetPendingRemoval,
+  ) {
+    const targetSelector = el.getAttribute(PHX_PORTAL)!;
+    const portalContainer = this.findPortalTarget(
+      targetSelector,
+      getPendingRemoval,
+    );
     if (!portalContainer) {
       throw new Error(
         "portal target with selector " + targetSelector + " not found",
       );
     }
-    // phx-portal templates must have a single root element, so we assume this to be
-    // the case here
+    // phx-portal templates must have a single root element
     const toTeleport = el.content.firstElementChild;
     // the PHX_SKIP optimization can also apply inside of the <template> elements
-    if (this.skipCIDSibling(toTeleport)) {
+    if (toTeleport && this.skipCIDSibling(toTeleport)) {
       return;
     }
     if (!toTeleport?.id) {
@@ -916,40 +960,63 @@ export default class DOMPatch {
         "phx-portal template must have a single root element with ID!",
       );
     }
-    const existing = document.getElementById(toTeleport.id);
-    let portalTarget;
-    if (existing) {
-      // check if the element needs to be moved to another target
-      if (!portalContainer.contains(existing)) {
-        portalContainer.appendChild(existing);
-      }
-      // we already teleported in a previous patch
-      portalTarget = existing;
-    } else {
-      // create empty target and morph it recursively
+    let portalTarget =
+      DOM.findTeleported(toTeleport.id) ||
+      document.getElementById(toTeleport.id);
+    if (!portalTarget) {
+      // First time this portal is shown: create an empty root and morph into it below.
       portalTarget = document.createElementNS(
         toTeleport.namespaceURI,
         toTeleport.localName,
       );
       portalContainer.appendChild(portalTarget);
+    } else if (portalTarget.parentNode !== portalContainer) {
+      // Already teleported in a previous patch; move if the target selector changed.
+      portalContainer.appendChild(portalTarget);
     }
+    this.morphTeleported(portalTarget, toTeleport, el, morph);
+    // Track the teleported ID so the view cleans it up on destroy even if the target is
+    // outside the view's own DOM.
+    this.view.pushPortalElementId(toTeleport.id);
+  }
+
+  /**
+   * Finds the live portal target matching `selector`, ignoring elements that this patch
+   * is removing (unless they are fading out with `phx-remove`).
+   */
+  private findPortalTarget(
+    selector: string,
+    getPendingRemoval: GetPendingRemoval,
+  ): Element | null {
+    const isStaying = (target: Element) => {
+      const removedEl = getPendingRemoval(target) as Element | null;
+      return !removedEl || removedEl.hasAttribute(this.phxRemove);
+    };
+
+    const first = document.querySelector(selector);
+    if (!first || isStaying(first)) return first;
+    return DOM.all(document, selector).find(isStaying) || null;
+  }
+
+  private morphTeleported(
+    target: Element,
+    toTeleport: Element,
+    template: Element,
+    morph: Morph,
+  ) {
     // mark the target as teleported;
     // to prevent unnecessary attribute modifications, we set the attribute
     // on the source and remove it after morphing (we could also just keep it)
     // otherwise morphdom would remove it, as the ref is not present in the source
     // and we'd need to set it back after each morph
     toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
-    toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
+    toTeleport.setAttribute(PHX_TELEPORTED_SRC, template.id);
     // We need to clone the element, because in some cases morphdom might
     // morph the same element multiple times and morphdom modifies the source
     // element.
-    morph(portalTarget, toTeleport.cloneNode(true), true);
+    morph(target, toTeleport.cloneNode(true));
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
-    // store a reference to the teleported element in the view
-    // to cleanup when the view is destroyed, in case the portal target
-    // is outside the view itself
-    this.view.pushPortalElementId(toTeleport.id);
   }
 
   private handleRuntimeHook(el: HTMLScriptElement, source: string) {

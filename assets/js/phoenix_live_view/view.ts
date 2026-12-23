@@ -2921,7 +2921,7 @@ export default class View {
     // case this is an external form submission from a teleported form.
     if (!this.liveSocket.unloaded) {
       this.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
+        const el = DOM.findTeleported(id);
         if (el) {
           el.remove();
         }
