@@ -528,10 +528,6 @@ const DOM = {
     return !!parents.find((parent) => parent.contains(el));
   },
 
-  firstPhxChild(el) {
-    return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
-  },
-
   /** The teleported element with the ID. Another element can have it for a moment. */
   findTeleported(id: string): Element | null {
     const el = document.getElementById(id);

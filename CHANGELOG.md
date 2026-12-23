@@ -2,6 +2,7 @@
 
 ### Bug fixes
 
+- Start nested LiveViews again if an element with several of them was removed and added again.
 - Fix LiveComponents and rows that are empty or lost when they move to another stream in the same update.
 - Remove the content of a portal if `phx-remove` removes an element that contains its source. Previously, it stayed until the next update.
 - Keep the content, streams and hooks of a LiveComponent that moves between a `Phoenix.Component.portal/1` and another part of the page in the same update. Previously, the component was empty or lost its stream items.

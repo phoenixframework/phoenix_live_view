@@ -352,7 +352,7 @@ export default class DOMPatch {
             // another element can have its ID by now
             if (teleportedEl?.getAttribute(PHX_TELEPORTED_SRC) === el.id) {
               teleportedEl.remove();
-              morphCallbacks.onNodeDiscarded!(teleportedEl);
+              this.discard(teleportedEl);
               this.view.dropPortalElementId(teleportedEl.id);
             }
           }
@@ -568,8 +568,8 @@ export default class DOMPatch {
       });
 
       // the server did not render these items again
-      this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
-      this.removeUnusedPortals().forEach((el) => this.onNodeDiscarded(el));
+      this.streamComponentRestore.forEach((el) => this.discard(el));
+      this.removeUnusedPortals().forEach((el) => this.discard(el));
     });
 
     if (liveSocket.isDebugEnabled()) {
@@ -663,6 +663,20 @@ export default class DOMPatch {
     this.trackAfterDiscarded(el);
   }
 
+  // Discards an element with everything in it, as morphdom only reports its own nodes.
+  private discard(el: Element) {
+    this.nestedViews(el).forEach((child) => this.onNodeDiscarded(child));
+    this.onNodeDiscarded(el);
+  }
+
+  private nestedViews(el: Element): Element[] {
+    return DOM.all(el, `[${PHX_SESSION}]`).filter(
+      (child) =>
+        this.view.ownsElement(child) ||
+        (DOM.isPhxSticky(child) && this.view.ownsElement(child.parentNode)),
+    );
+  }
+
   private maybePendingRemove(node) {
     if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
       this.pendingRemoves.push(node);
@@ -688,8 +702,9 @@ export default class DOMPatch {
     } else {
       // only remove the element now if it has no phx-remove binding
       if (!this.maybePendingRemove(child)) {
+        // sticky LiveViews in it only have an owner while it is on the page
+        this.discard(child);
         child.remove();
-        this.onNodeDiscarded(child);
       }
     }
   }
@@ -815,15 +830,16 @@ export default class DOMPatch {
     if (pendingRemoves.length > 0) {
       liveSocket.transitionRemoves(pendingRemoves, this.view, () => {
         pendingRemoves.forEach((el) => {
-          const child = DOM.firstPhxChild(el);
-          if (child) {
-            liveSocket.destroyViewByEl(child);
-          }
+          const views =
+            DOM.isPhxChild(el) || DOM.isPhxSticky(el)
+              ? [el]
+              : this.nestedViews(el);
+          views.forEach((view) => liveSocket.destroyViewByEl(view));
           el.remove();
         });
         // the elements can contain the source of portals
         const portals = this.removeUnusedPortals();
-        portals.forEach((el) => this.onNodeDiscarded(el));
+        portals.forEach((el) => this.discard(el));
         this.trackAfterTransitionsDiscarded(pendingRemoves.concat(portals));
       });
     }
