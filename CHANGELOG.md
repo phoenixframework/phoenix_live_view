@@ -1,6 +1,8 @@
 # Changelog for v1.3
 
-Empty so far.
+### Bug fixes
+
+- Fix LiveComponents and rows that are empty or lost when they move to another stream in the same update.
 
 ## v1.2
 
