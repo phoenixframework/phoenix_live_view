@@ -100,6 +100,8 @@ export default class View {
   isDead: boolean;
   root: View;
   portalElementIds: Set<string>;
+  // replies with a diff that was not applied yet
+  private waitingReplies = 0;
   private channel: Channel;
   private rendered: Rendered | null;
   private flash: string | null;
@@ -1542,6 +1544,7 @@ export default class View {
             resolve({ type: "ok", resp: resp, reply: hookReply, ref });
           };
           if (resp.diff) {
+            this.waitingReplies++;
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
                 if (ref !== null) {
@@ -1549,14 +1552,22 @@ export default class View {
                 }
                 // releasing locks can start a transition, e.g. phx-remove
                 this.liveSocket.requestNextDOMUpdate(() => {
+                  this.waitingReplies--;
                   this.update(diff, events);
                   finish(reply);
                 });
               });
             });
           } else {
-            if (ref !== null) {
-              this.undoRefs(ref, payload.event);
+            const undo = () => {
+              if (ref !== null) this.undoRefs(ref, payload.event);
+            };
+            if (this.waitingReplies > 0) {
+              // Locks are released in the order of the replies. The caller must not
+              // wait for it, as the current transition can wait for the caller.
+              this.liveSocket.requestDOMUpdate(undo);
+            } else {
+              undo();
             }
             finish(null);
           }
