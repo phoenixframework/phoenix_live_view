@@ -1547,8 +1547,11 @@ export default class View {
                 if (ref !== null) {
                   this.undoRefs(ref, payload.event);
                 }
-                this.update(diff, events);
-                finish(reply);
+                // releasing locks can start a transition, e.g. phx-remove
+                this.liveSocket.requestNextDOMUpdate(() => {
+                  this.update(diff, events);
+                  finish(reply);
+                });
               });
             });
           } else {

@@ -678,8 +678,11 @@ export default class DOMPatch {
   }
 
   private maybePendingRemove(node) {
+    // an earlier patch already started the removal
+    if (DOM.private(node, "removing")) return true;
     if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
       this.pendingRemoves.push(node);
+      DOM.putPrivate(node, "removing", true);
       return true;
     } else {
       return false;

@@ -2,6 +2,8 @@
 
 ### Bug fixes
 
+- Keep elements that are added again while a `phx-remove` transition runs. Previously, they were removed when the transition ended.
+- Run `phx-remove` only once if the page updates during the transition.
 - Start nested LiveViews again if an element with several of them was removed and added again.
 - Fix LiveComponents and rows that are empty or lost when they move to another stream in the same update.
 - Remove the content of a portal if `phx-remove` removes an element that contains its source. Previously, it stayed until the next update.
