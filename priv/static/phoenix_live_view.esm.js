@@ -792,6 +792,26 @@ var DOM = {
   firstPhxChild(el) {
     return this.isPhxChild(el) ? el : this.all(el, `[${PHX_PARENT_ID}]`)[0];
   },
+  /** The teleported element with the ID. Another element can have it for a moment. */
+  findTeleported(id) {
+    const el = document.getElementById(id);
+    if (!el || el.hasAttribute(PHX_TELEPORTED_SRC))
+      return el;
+    return document.querySelector(
+      `[id="${CSS.escape(id)}"][${PHX_TELEPORTED_SRC}]`
+    );
+  },
+  /** The source of a portal with the ID. Another element can have it for a moment. */
+  findPortalTemplate(id) {
+    const el = document.getElementById(id);
+    if (!el)
+      return null;
+    if (DOM.isPortalTemplate(el))
+      return el;
+    return document.querySelector(
+      `template[id="${CSS.escape(id)}"][${PHX_PORTAL}]`
+    );
+  },
   isPortalTemplate(el) {
     return el.tagName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
   },
@@ -2187,10 +2207,17 @@ function morphdomFactory(morphAttrs2) {
     };
     var childrenOnly = options.childrenOnly === true;
     var keyedRoot = options.keyedRoot === true;
+    var indexInstead = options.indexInstead;
+    var onBeforeCleanup = options.onBeforeCleanup;
+    var onBeforeNodeMoved = options.onBeforeNodeMoved || function(node) {
+      return node;
+    };
     var fromNodesLookup = /* @__PURE__ */ Object.create(null);
     var keyedRemovalList = [];
+    var isKeyedRemoval = /* @__PURE__ */ Object.create(null);
     function addKeyedRemoval(key) {
       keyedRemovalList.push(key);
+      isKeyedRemoval[key] = true;
     }
     function walkDiscardedChildNodes(node, skipKeyedNodes) {
       if (node.nodeType === ELEMENT_NODE) {
@@ -2220,6 +2247,7 @@ function morphdomFactory(morphAttrs2) {
       walkDiscardedChildNodes(node, skipKeyedNodes);
     }
     function indexTree(node) {
+      node = indexInstead && indexInstead.get(node) || node;
       if (node.nodeType === ELEMENT_NODE || node.nodeType === DOCUMENT_FRAGMENT_NODE2) {
         var curChild = node.firstChild;
         while (curChild) {
@@ -2242,6 +2270,7 @@ function morphdomFactory(morphAttrs2) {
         if (key) {
           var unmatchedFromEl = fromNodesLookup[key];
           if (unmatchedFromEl && compareNodeNames(curChild, unmatchedFromEl)) {
+            unmatchedFromEl = onBeforeNodeMoved(unmatchedFromEl, curChild.parentNode);
             curChild.parentNode.replaceChild(unmatchedFromEl, curChild);
             morphEl(unmatchedFromEl, curChild);
           } else {
@@ -2301,6 +2330,7 @@ function morphdomFactory(morphAttrs2) {
       var curToNodeKey;
       var curFromNodeKey;
       var fromNextSibling;
+      var visitedFromNodeChild;
       var toNextSibling;
       var matchingFromEl;
       outer:
@@ -2309,6 +2339,7 @@ function morphdomFactory(morphAttrs2) {
           curToNodeKey = getNodeKey(curToNodeChild);
           while (!skipFrom && curFromNodeChild) {
             fromNextSibling = curFromNodeChild.nextSibling;
+            visitedFromNodeChild = curFromNodeChild;
             if (curToNodeChild.isSameNode && curToNodeChild.isSameNode(curFromNodeChild)) {
               curToNodeChild = toNextSibling;
               curFromNodeChild = fromNextSibling;
@@ -2325,6 +2356,7 @@ function morphdomFactory(morphAttrs2) {
                       if (fromNextSibling === matchingFromEl) {
                         isCompatible = false;
                       } else {
+                        matchingFromEl = onBeforeNodeMoved(matchingFromEl, fromEl);
                         fromEl.insertBefore(matchingFromEl, curFromNodeChild);
                         if (curFromNodeKey) {
                           addKeyedRemoval(curFromNodeKey);
@@ -2349,6 +2381,9 @@ function morphdomFactory(morphAttrs2) {
                 isCompatible = isCompatible !== false && compareNodeNames(curFromNodeChild, curToNodeChild);
                 if (isCompatible) {
                   morphEl(curFromNodeChild, curToNodeChild);
+                  if (fromNextSibling && fromNextSibling.parentNode !== fromEl) {
+                    fromNextSibling = (visitedFromNodeChild.parentNode === fromEl ? visitedFromNodeChild : curFromNodeChild).nextSibling;
+                  }
                 }
               } else if (curFromNodeType === TEXT_NODE || curFromNodeType == COMMENT_NODE) {
                 isCompatible = true;
@@ -2376,11 +2411,12 @@ function morphdomFactory(morphAttrs2) {
           }
           if (curToNodeKey && (matchingFromEl = fromNodesLookup[curToNodeKey]) && compareNodeNames(matchingFromEl, curToNodeChild)) {
             if (!skipFrom) {
+              matchingFromEl = onBeforeNodeMoved(matchingFromEl, fromEl);
               addChild(fromEl, matchingFromEl);
             }
             morphEl(matchingFromEl, curToNodeChild);
           } else {
-            var onBeforeNodeAddedResult = onBeforeNodeAdded(curToNodeChild);
+            var onBeforeNodeAddedResult = onBeforeNodeAdded(curToNodeChild, fromEl);
             if (onBeforeNodeAddedResult !== false) {
               if (onBeforeNodeAddedResult) {
                 curToNodeChild = onBeforeNodeAddedResult;
@@ -2401,6 +2437,24 @@ function morphdomFactory(morphAttrs2) {
         specialElHandler(fromEl, toEl);
       }
     }
+    function getPendingRemoval(node) {
+      for (; node; node = node.parentNode) {
+        var key = getNodeKey(node);
+        if (key && isKeyedRemoval[key] && fromNodesLookup[key] === node) {
+          return node;
+        }
+      }
+      return null;
+    }
+    function cleanup() {
+      try {
+        if (onBeforeCleanup) {
+          onBeforeCleanup(morphRoot, getPendingRemoval);
+        }
+      } finally {
+        cleanupKeyedNodes();
+      }
+    }
     function cleanupKeyedNodes() {
       for (var i = 0, len = keyedRemovalList.length; i < len; i++) {
         var elToRemove = fromNodesLookup[keyedRemovalList[i]];
@@ -2408,6 +2462,49 @@ function morphdomFactory(morphAttrs2) {
           removeNode(elToRemove, elToRemove.parentNode, false);
         }
       }
+    }
+    function morphRoot(fromNode2, toNode2, childrenOnly2) {
+      var morphedNode = fromNode2;
+      var morphedNodeType = morphedNode.nodeType;
+      var toNodeType = toNode2.nodeType;
+      if (!childrenOnly2) {
+        if (morphedNodeType === ELEMENT_NODE) {
+          if (toNodeType === ELEMENT_NODE) {
+            if (!compareNodeNames(fromNode2, toNode2)) {
+              onNodeDiscarded(fromNode2);
+              morphedNode = createElementNS(toNode2.nodeName, toNode2.namespaceURI);
+              fromNode2.ownerDocument.adoptNode(morphedNode);
+              moveChildren(fromNode2, morphedNode);
+            }
+          } else {
+            morphedNode = toNode2;
+          }
+        } else if (morphedNodeType === TEXT_NODE || morphedNodeType === COMMENT_NODE) {
+          if (toNodeType === morphedNodeType) {
+            if (morphedNode.nodeValue !== toNode2.nodeValue) {
+              morphedNode.nodeValue = toNode2.nodeValue;
+            }
+            return morphedNode;
+          } else {
+            morphedNode = toNode2;
+          }
+        }
+      }
+      if (morphedNode === toNode2) {
+        onNodeDiscarded(fromNode2);
+      } else {
+        if (toNode2.isSameNode && toNode2.isSameNode(morphedNode)) {
+          return;
+        }
+        morphEl(morphedNode, toNode2, childrenOnly2);
+      }
+      if (!childrenOnly2 && morphedNode !== fromNode2 && fromNode2.parentNode) {
+        if (morphedNode.actualize) {
+          morphedNode = morphedNode.actualize(fromNode2.ownerDocument || doc);
+        }
+        fromNode2.parentNode.replaceChild(morphedNode, fromNode2);
+      }
+      return morphedNode;
     }
     if (keyedRoot && !childrenOnly) {
       var fromNodeKey = getNodeKey(fromNode);
@@ -2422,50 +2519,13 @@ function morphdomFactory(morphAttrs2) {
         }
         handleNodeAdded(toNode);
         walkDiscardedChildNodes(fromNode, false);
-        cleanupKeyedNodes();
+        cleanup();
         return toNode;
       }
     }
-    var morphedNode = fromNode;
-    var morphedNodeType = morphedNode.nodeType;
-    var toNodeType = toNode.nodeType;
-    if (!childrenOnly) {
-      if (morphedNodeType === ELEMENT_NODE) {
-        if (toNodeType === ELEMENT_NODE) {
-          if (!compareNodeNames(fromNode, toNode)) {
-            onNodeDiscarded(fromNode);
-            morphedNode = moveChildren(fromNode, createElementNS(toNode.nodeName, toNode.namespaceURI));
-          }
-        } else {
-          morphedNode = toNode;
-        }
-      } else if (morphedNodeType === TEXT_NODE || morphedNodeType === COMMENT_NODE) {
-        if (toNodeType === morphedNodeType) {
-          if (morphedNode.nodeValue !== toNode.nodeValue) {
-            morphedNode.nodeValue = toNode.nodeValue;
-          }
-          return morphedNode;
-        } else {
-          morphedNode = toNode;
-        }
-      }
-    }
-    if (morphedNode === toNode) {
-      onNodeDiscarded(fromNode);
-    } else {
-      if (toNode.isSameNode && toNode.isSameNode(morphedNode)) {
-        return;
-      }
-      morphEl(morphedNode, toNode, childrenOnly);
-      cleanupKeyedNodes();
-    }
-    if (!childrenOnly && morphedNode !== fromNode && fromNode.parentNode) {
-      if (morphedNode.actualize) {
-        morphedNode = morphedNode.actualize(fromNode.ownerDocument || doc);
-      }
-      fromNode.parentNode.replaceChild(morphedNode, fromNode);
-    }
-    return morphedNode;
+    var result = morphRoot(fromNode, toNode, childrenOnly);
+    cleanup();
+    return result;
   };
 }
 var morphdom = morphdomFactory(morphAttrs);
@@ -2543,9 +2603,9 @@ var DOMPatch = class {
     const added = [];
     const updates = [];
     const appendPrependUpdates = [];
-    let portalCallbacks = [];
+    let portalTemplates = [];
     let externalFormTriggered = null;
-    const morph = (targetContainer2, source, withChildren = this.withChildren) => {
+    const morph = (targetContainer2, source, withChildren = this.withChildren, options = {}) => {
       const morphCallbacks = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
         // does not include the LV attrs (data-phx-session, etc.)
@@ -2626,7 +2686,7 @@ var DOMPatch = class {
           }
           this.maybeReOrderStream(el, true);
           if (dom_default.isPortalTemplate(el)) {
-            portalCallbacks.push(() => this.teleport(el, morph));
+            portalTemplates.push(el);
           }
           if (el instanceof HTMLImageElement && el.srcset) {
             el.srcset = el.srcset;
@@ -2669,10 +2729,10 @@ var DOMPatch = class {
             return false;
           }
           if (dom_default.isPortalTemplate(el)) {
-            const teleportedEl = document.getElementById(
+            const teleportedEl = dom_default.findTeleported(
               el.content.firstElementChild?.id || ""
             );
-            if (teleportedEl) {
+            if (teleportedEl?.getAttribute(PHX_TELEPORTED_SRC) === el.id) {
               teleportedEl.remove();
               morphCallbacks.onNodeDiscarded(teleportedEl);
               this.view.dropPortalElementId(teleportedEl.id);
@@ -2744,8 +2804,9 @@ var DOMPatch = class {
           }
           dom_default.copyPrivates(toEl, fromEl);
           if (dom_default.isPortalTemplate(toEl)) {
-            portalCallbacks.push(() => this.teleport(toEl, morph));
+            portalTemplates.push(toEl);
             fromEl.content.replaceChildren(toEl.content.cloneNode(true));
+            fromEl.setAttribute(PHX_PORTAL, toEl.getAttribute(PHX_PORTAL));
             return false;
           }
           if (isFocusedFormEl && fromEl.type !== "hidden" && !focusedSelectChanged && !toEl.hasAttribute(phxPatchFocused)) {
@@ -2775,7 +2836,10 @@ var DOMPatch = class {
           }
         }
       };
-      return index_default(targetContainer2, source, morphCallbacks);
+      return index_default(targetContainer2, source, {
+        ...morphCallbacks,
+        ...options
+      });
     };
     this.trackBeforeUpdated(container, container);
     liveSocket.time("morphdom", () => {
@@ -2804,29 +2868,20 @@ var DOMPatch = class {
           });
         });
       }
-      morph(targetContainer, html);
-      let teleportCount = 0;
-      while (portalCallbacks.length > 0 && teleportCount < 5) {
-        const copy = portalCallbacks.slice();
-        portalCallbacks = [];
-        copy.forEach((callback) => callback());
-        teleportCount++;
-      }
-      this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
-      this.view.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
-        if (el) {
-          const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
-          if (srcId) {
-            const source = document.getElementById(srcId);
-            if (!source) {
-              el.remove();
-              this.onNodeDiscarded(el);
-              this.view.dropPortalElementId(id);
-            }
+      morph(targetContainer, html, this.withChildren, {
+        indexInstead: this.teleportedElements(),
+        onBeforeCleanup: (morph2, getPendingRemoval) => {
+          while (portalTemplates.length > 0) {
+            const templates = portalTemplates;
+            portalTemplates = [];
+            templates.forEach(
+              (el) => this.teleport(el, morph2, getPendingRemoval)
+            );
           }
         }
       });
+      this.streamComponentRestore.forEach((el) => this.onNodeDiscarded(el));
+      this.removeUnusedPortals().forEach((el) => this.onNodeDiscarded(el));
     });
     if (liveSocket.isDebugEnabled()) {
       detectDuplicateIds(reportError);
@@ -2998,6 +3053,26 @@ var DOMPatch = class {
       }
     }
   }
+  // Removes teleported elements whose source is not in the view any more. They can
+  // contain the source of others.
+  removeUnusedPortals() {
+    const { view } = this;
+    const removed = [];
+    let count;
+    do {
+      count = removed.length;
+      view.portalElementIds.forEach((id) => {
+        const el = dom_default.findTeleported(id);
+        const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
+        if (!el || !srcId || dom_default.findPortalTemplate(srcId))
+          return;
+        el.remove();
+        view.dropPortalElementId(id);
+        removed.push(el);
+      });
+    } while (removed.length > count);
+    return removed;
+  }
   transitionPendingRemoves() {
     const { pendingRemoves, liveSocket } = this;
     if (pendingRemoves.length > 0) {
@@ -3009,7 +3084,9 @@ var DOMPatch = class {
           }
           el.remove();
         });
-        this.trackAfterTransitionsDiscarded(pendingRemoves);
+        const portals = this.removeUnusedPortals();
+        portals.forEach((el) => this.onNodeDiscarded(el));
+        this.trackAfterTransitionsDiscarded(pendingRemoves.concat(portals));
       });
     }
   }
@@ -3063,16 +3140,37 @@ var DOMPatch = class {
     }
     return true;
   }
-  teleport(el, morph) {
+  // Teleported elements belong to the same tree as their source, so elements can move
+  // between them and the rest of the view.
+  teleportedElements() {
+    const { view } = this;
+    if (view.portalElementIds.size === 0)
+      return;
+    const trees = /* @__PURE__ */ new Map();
+    view.portalElementIds.forEach((id) => {
+      const el = dom_default.findTeleported(id);
+      const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
+      if (!el || !srcId)
+        return;
+      const template = dom_default.findPortalTemplate(srcId);
+      if (template)
+        trees.set(template, el);
+    });
+    return trees;
+  }
+  teleport(el, morph, getPendingRemoval) {
     const targetSelector = el.getAttribute(PHX_PORTAL);
-    const portalContainer = document.querySelector(targetSelector);
+    const portalContainer = this.findPortalTarget(
+      targetSelector,
+      getPendingRemoval
+    );
     if (!portalContainer) {
       throw new Error(
         "portal target with selector " + targetSelector + " not found"
       );
     }
     const toTeleport = el.content.firstElementChild;
-    if (this.skipCIDSibling(toTeleport)) {
+    if (toTeleport && this.skipCIDSibling(toTeleport)) {
       return;
     }
     if (!toTeleport?.id) {
@@ -3080,26 +3178,39 @@ var DOMPatch = class {
         "phx-portal template must have a single root element with ID!"
       );
     }
-    const existing = document.getElementById(toTeleport.id);
-    let portalTarget;
-    if (existing) {
-      if (!portalContainer.contains(existing)) {
-        portalContainer.appendChild(existing);
-      }
-      portalTarget = existing;
-    } else {
+    let portalTarget = dom_default.findTeleported(toTeleport.id) || document.getElementById(toTeleport.id);
+    if (!portalTarget) {
       portalTarget = document.createElementNS(
         toTeleport.namespaceURI,
         toTeleport.localName
       );
       portalContainer.appendChild(portalTarget);
+    } else if (portalTarget.parentNode !== portalContainer) {
+      portalContainer.appendChild(portalTarget);
     }
+    this.morphTeleported(portalTarget, toTeleport, el, morph);
+    this.view.pushPortalElementId(toTeleport.id);
+  }
+  /**
+   * Finds the live portal target matching `selector`, ignoring elements that this patch
+   * is removing (unless they are fading out with `phx-remove`).
+   */
+  findPortalTarget(selector, getPendingRemoval) {
+    const isStaying = (target) => {
+      const removedEl = getPendingRemoval(target);
+      return !removedEl || removedEl.hasAttribute(this.phxRemove);
+    };
+    const first = document.querySelector(selector);
+    if (!first || isStaying(first))
+      return first;
+    return dom_default.all(document, selector).find(isStaying) || null;
+  }
+  morphTeleported(target, toTeleport, template, morph) {
     toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
-    toTeleport.setAttribute(PHX_TELEPORTED_SRC, el.id);
-    morph(portalTarget, toTeleport.cloneNode(true), true);
+    toTeleport.setAttribute(PHX_TELEPORTED_SRC, template.id);
+    morph(target, toTeleport.cloneNode(true));
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
-    this.view.pushPortalElementId(toTeleport.id);
   }
   handleRuntimeHook(el, source) {
     const name = el.getAttribute(PHX_RUNTIME_HOOK);
@@ -6842,7 +6953,7 @@ var View = class _View {
   destroyPortalElements() {
     if (!this.liveSocket.unloaded) {
       this.portalElementIds.forEach((id) => {
-        const el = document.getElementById(id);
+        const el = dom_default.findTeleported(id);
         if (el) {
           el.remove();
         }
