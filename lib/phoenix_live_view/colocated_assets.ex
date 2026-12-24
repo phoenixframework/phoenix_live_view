@@ -13,7 +13,7 @@ defmodule Phoenix.LiveView.ColocatedAssets do
     defstruct [:filename, :data, :callback, :component]
   end
 
-  @callback build_manifests(colocated :: list(t())) :: list({binary(), binary()})
+  @callback build_manifests(colocated :: list(t())) :: list({binary(), iodata()})
 
   @doc """
   Extracts content into the colocated directory.
@@ -48,38 +48,62 @@ defmodule Phoenix.LiveView.ColocatedAssets do
   def compile do
     # this step runs after all modules have been compiled
     # so we can write the final manifests and remove outdated files
-    clear_manifests!()
     callback_colocated_map = clear_outdated_and_get_files!()
     File.mkdir_p!(target_dir())
 
     warn_for_outdated_config!()
 
-    Enum.each(configured_callbacks(), fn callback_module ->
-      true = Code.ensure_loaded?(callback_module)
+    manifests =
+      Enum.flat_map(configured_callbacks(), fn callback_module ->
+        true = Code.ensure_loaded?(callback_module)
 
-      files =
-        case callback_colocated_map do
-          %{^callback_module => files} ->
-            files
+        files =
+          case callback_colocated_map do
+            %{^callback_module => files} ->
+              files
 
-          _ ->
-            []
-        end
+            _ ->
+              []
+          end
 
-      for {name, content} <- callback_module.build_manifests(files) do
-        File.write!(Path.join(target_dir(), name), content)
-      end
-    end)
+        callback_module.build_manifests(files)
+      end)
+
+    # A bundler watching the manifests (esbuild --watch, for example) may read
+    # them at any moment, so a manifest is never removed before it is written:
+    # it is only written when its content changed, and then replaced in one
+    # step. Manifests that are no longer built are removed afterwards.
+    for {name, content} <- manifests do
+      write_manifest!(Path.join(target_dir(), name), content)
+    end
+
+    clear_manifests!(Enum.map(manifests, fn {name, _content} -> name end))
 
     maybe_link_node_modules!()
   end
 
-  defp clear_manifests! do
+  defp write_manifest!(path, content) do
+    # build_manifests/1 may return iodata
+    content = IO.iodata_to_binary(content)
+
+    case File.read(path) do
+      {:ok, ^content} ->
+        :ok
+
+      _ ->
+        tmp_path = "#{path}.#{System.pid()}.tmp"
+        File.write!(tmp_path, content)
+        File.rename!(tmp_path, path)
+    end
+  end
+
+  defp clear_manifests!(keep) do
     target_dir = target_dir()
 
     manifests =
       Path.wildcard(Path.join(target_dir, "*"))
       |> Enum.filter(&File.regular?(&1))
+      |> Enum.reject(&(Path.basename(&1) in keep))
 
     for manifest <- manifests, do: File.rm!(manifest)
   end

@@ -219,6 +219,43 @@ defmodule Phoenix.LiveView.ColocatedJSTest do
     assert File.read!(manifest) == "export const hooks = {};\nexport default {};"
   end
 
+  test "keeps an unchanged manifest in place and removes outdated manifests" do
+    defmodule TestComponentUnchanged do
+      use Phoenix.Component
+      alias Phoenix.LiveView.ColocatedJS, as: Colo
+
+      def fun(assigns) do
+        ~H"""
+        <script :type={Colo} name="my-script">
+          export default function () {}
+        </script>
+        """
+      end
+    end
+
+    target = Path.join(Mix.Project.build_path(), "phoenix-colocated/phoenix_live_view")
+    manifest = Path.join(target, "index.js")
+    outdated = Path.join(target, "outdated.js")
+
+    Phoenix.LiveView.ColocatedAssets.compile()
+    assert File.read!(manifest) =~ "my-script"
+    File.write!(outdated, "export default {};")
+    # a rewrite of the manifest would reset its modification time
+    mtime = {{2020, 1, 1}, {0, 0, 0}}
+    File.touch!(manifest, mtime)
+
+    Phoenix.LiveView.ColocatedAssets.compile()
+
+    # the manifest was neither removed nor rewritten, so a bundler that
+    # watches it never sees it missing
+    assert %File.Stat{mtime: ^mtime} = File.stat!(manifest)
+    refute File.exists?(outdated)
+    assert Path.wildcard(Path.join(target, "*.tmp")) == []
+  after
+    :code.delete(__MODULE__.TestComponentUnchanged)
+    :code.purge(__MODULE__.TestComponentUnchanged)
+  end
+
   describe "node_modules symlink" do
     @node_modules Path.expand("../../assets/node_modules", __DIR__)
     @symlink Path.join(
