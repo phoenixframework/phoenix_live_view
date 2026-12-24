@@ -568,13 +568,13 @@ var DOM = {
     const parentCids = /* @__PURE__ */ new Set();
     const childrenCids = /* @__PURE__ */ new Set();
     cids.forEach((cid) => {
-      const parents = this.all(
+      const parents2 = this.all(
         document,
         `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`
       );
-      if (parents.length === 0)
+      if (parents2.length === 0)
         onMissing?.(cid);
-      parents.forEach((parent) => {
+      parents2.forEach((parent) => {
         parentCids.add(cid);
         this.all(parent, `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}]`).map((el) => parseInt(el.getAttribute(PHX_COMPONENT))).forEach((childCID) => childrenCids.add(childCID));
       });
@@ -789,8 +789,8 @@ var DOM = {
   isPhxSticky(node) {
     return node.getAttribute && node.getAttribute(PHX_STICKY) !== null;
   },
-  isChildOfAny(el, parents) {
-    return !!parents.find((parent) => parent.contains(el));
+  isChildOfAny(el, parents2) {
+    return !!parents2.find((parent) => parent.contains(el));
   },
   /** The teleported element with the ID. Another element can have it for a moment. */
   findTeleported(id) {
@@ -813,7 +813,7 @@ var DOM = {
     );
   },
   isPortalTemplate(el) {
-    return el.tagName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
+    return el.nodeName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
   },
   closestViewEl(el) {
     const portalOrViewEl = el.closest(
@@ -1763,70 +1763,66 @@ var ElementRef = class _ElementRef {
     this.lockRef = el.hasAttribute(PHX_REF_LOCK) ? parseInt(el.getAttribute(PHX_REF_LOCK), 10) : null;
   }
   // public
-  maybeUndo(ref, phxEvent, eachCloneCallback) {
-    if (!this.isWithin(ref)) {
-      dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
-        pendingRefs.push(ref);
-        return pendingRefs;
-      });
-      return;
-    }
-    this.undoLocks(ref, phxEvent, eachCloneCallback);
-    this.undoLoading(ref, phxEvent);
-    dom_default.updatePrivate(this.el, PHX_PENDING_REFS, [], (pendingRefs) => {
-      return pendingRefs.filter((pendingRef) => {
-        let opts = {
-          detail: { ref: pendingRef, event: phxEvent },
+  /**
+   * Undoes the lock and the loading state. Returns the events to dispatch, which should
+   * happen once the element is up to date.
+   */
+  undo(ref, phxEvent) {
+    const events = [];
+    const undone = (kind, undoneRef) => {
+      const undoEvent = (undoneRef2, ref2) => events.push(
+        new CustomEvent(`phx:undo-${kind}:${undoneRef2}`, {
+          detail: { ref: ref2, event: phxEvent },
           bubbles: true,
           cancelable: false
-        };
-        if (this.loadingRef && this.loadingRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-loading:${pendingRef}`, opts)
-          );
-        }
-        if (this.lockRef && this.lockRef > pendingRef) {
-          this.el.dispatchEvent(
-            new CustomEvent(`phx:undo-lock:${pendingRef}`, opts)
-          );
-        }
-        return pendingRef > ref;
-      });
-    });
+        })
+      );
+      undoEvent(undoneRef, ref);
+      dom_default.updatePrivate(
+        this.el,
+        PHX_PENDING_REFS,
+        [],
+        (pendingRefs) => pendingRefs.filter(([pendingKind, pendingRef]) => {
+          if (pendingKind !== kind)
+            return true;
+          undoEvent(pendingRef, pendingRef);
+          return false;
+        })
+      );
+    };
+    if (this.isLockUndoneBy(ref)) {
+      this.el.removeAttribute(PHX_REF_LOCK);
+      undone("lock", this.lockRef);
+    }
+    this.undoLoading(ref, () => undone("loading", this.loadingRef));
     if (this.isFullyResolvedBy(ref)) {
       this.el.removeAttribute(PHX_REF_SRC);
     }
+    return events;
+  }
+  /** Sets the ref of a lock or loading state. A newer ref replaces an older one. */
+  static setRef(el, kind, ref) {
+    const attr = kind === "lock" ? PHX_REF_LOCK : PHX_REF_LOADING;
+    const previous = el.getAttribute(attr);
+    if (previous !== null && previous !== ref.toString()) {
+      dom_default.updatePrivate(el, PHX_PENDING_REFS, [], (pendingRefs) => [
+        ...pendingRefs,
+        [kind, parseInt(previous, 10)]
+      ]);
+    }
+    el.setAttribute(attr, ref.toString());
+  }
+  /** Removes all locks and loading states without any events. */
+  static clear(el) {
+    if (!el.hasAttribute(PHX_REF_SRC))
+      return;
+    new _ElementRef(el).undoLoading(Infinity, () => {
+    });
+    PHX_PENDING_ATTRS.forEach((attr) => el.removeAttribute(attr));
+    dom_default.deletePrivate(el, PHX_PENDING_REFS);
   }
   // private
-  isWithin(ref) {
-    return !(this.loadingRef !== null && this.loadingRef > ref && this.lockRef !== null && this.lockRef > ref);
-  }
-  // Check for cloned PHX_REF_LOCK element that has been morphed behind
-  // the scenes while this element was locked in the DOM.
-  // When we apply the cloned tree to the active DOM element, we must
-  //
-  //   1. execute pending mounted hooks for nodes now in the DOM
-  //   2. undo any ref inside the cloned tree that has since been ack'd
-  undoLocks(ref, phxEvent, eachCloneCallback) {
-    if (!this.isLockUndoneBy(ref)) {
-      return;
-    }
-    const clonedTree = dom_default.private(this.el, PHX_REF_LOCK);
-    if (clonedTree) {
-      eachCloneCallback(clonedTree);
-      dom_default.deletePrivate(this.el, PHX_REF_LOCK);
-    }
-    this.el.removeAttribute(PHX_REF_LOCK);
-    const opts = {
-      detail: { ref, event: phxEvent },
-      bubbles: true,
-      cancelable: false
-    };
-    this.el.dispatchEvent(
-      new CustomEvent(`phx:undo-lock:${this.lockRef}`, opts)
-    );
-  }
-  undoLoading(ref, phxEvent) {
+  undoLoading(ref, onUndone) {
     if (!this.isLoadingUndoneBy(ref)) {
       if (this.canUndoLoading(ref) && this.el.classList.contains("phx-submit-loading")) {
         this.el.classList.remove("phx-change-loading");
@@ -1850,14 +1846,7 @@ var ElementRef = class _ElementRef {
         this.el.textContent = disableRestore;
         this.el.removeAttribute(PHX_DISABLE_WITH_RESTORE);
       }
-      const opts = {
-        detail: { ref, event: phxEvent },
-        bubbles: true,
-        cancelable: false
-      };
-      this.el.dispatchEvent(
-        new CustomEvent(`phx:undo-loading:${this.loadingRef}`, opts)
-      );
+      onUndone();
     }
     PHX_EVENT_CLASSES.forEach((name) => {
       if (name !== "phx-submit-loading" || this.canUndoLoading(ref)) {
@@ -1868,7 +1857,6 @@ var ElementRef = class _ElementRef {
   isLoadingUndoneBy(ref) {
     return this.loadingRef === null ? false : this.loadingRef <= ref;
   }
-  /** @internal */
   isLockUndoneBy(ref) {
     return this.lockRef === null ? false : this.lockRef <= ref;
   }
@@ -1880,6 +1868,558 @@ var ElementRef = class _ElementRef {
     return this.lockRef === null || this.lockRef <= ref;
   }
 };
+
+// js/phoenix_live_view/lock_copies.ts
+var isCopy = (node) => node.ownerDocument === copyDocument;
+var copyDocument;
+var LockCopies = class {
+  constructor(view) {
+    this.view = view;
+    /** The copies by their locked element: LockedEl -> Copy */
+    this.copies = /* @__PURE__ */ new Map();
+    /**
+     * Portal content that is not on the page yet, because its source or target is in a copy:
+     * PortalRootId -> CopyPortalRoot (e.g. "modal" -> <div id="modal">)
+     */
+    this.portals = /* @__PURE__ */ new Map();
+    /**
+     * The live element (locked element or nested LiveView) that the current patch shows
+     * instead of an element from a copy: CopyEl -> LiveEl
+     */
+    this.shownAs = /* @__PURE__ */ new WeakMap();
+    /**
+     * Elements that a patch changed in a copy, and their ancestors inside the copy.
+     * Unlocking only patches `touched` elements and walks through `aroundTouched` to reach
+     * them, skipping untouched subtrees so client state (e.g. inputs, custom DOM) survives.
+     */
+    this.touched = /* @__PURE__ */ new WeakSet();
+    this.aroundTouched = /* @__PURE__ */ new WeakSet();
+    /**
+     * Maps each element in a copy to the element on the page it was cloned from, so an
+     * unlock can jump directly to touched children without morphing untouched ancestors:
+     * CopyEl -> LiveEl
+     */
+    this.originals = /* @__PURE__ */ new WeakMap();
+    /**
+     * Outdated live elements (locked elements or nested LiveViews) kept on the page by the
+     * current patch instead of showing their copy.
+     */
+    this.kept = /* @__PURE__ */ new Set();
+    /** Visible teleported portal roots whose source was removed from the server page. */
+    this.outdatedPortals = /* @__PURE__ */ new Set();
+    /** Component CIDs in waiting or outdated portals removed from the server page. */
+    this.removedCIDs = /* @__PURE__ */ new Set();
+    /**
+     * Outdated live elements during a patch, indexed by key (see `keysOf`):
+     * Key -> OutdatedLiveEl (e.g. "#id", "component 1", "magic 2" -> <div id="id">)
+     * We prefix the keys to keep namespaces disjoint, e.g. id="1" vs data-phx-component="1".
+     */
+    this.outdated = null;
+  }
+  // Lifecycle & copies
+  get isEmpty() {
+    return this.copies.size === 0 && this.portals.size === 0;
+  }
+  /**
+   * Must be called before each patch. Several copies can be applied one after another. This
+   * doesn't make other elements outdated, so the index can stay, see `outdatedVersion`.
+   */
+  startPatch(fromCopy = false) {
+    this.kept.clear();
+    this.shownAs = /* @__PURE__ */ new WeakMap();
+    if (!fromCopy)
+      this.outdated = null;
+  }
+  clear() {
+    this.copies.clear();
+    this.portals.clear();
+    this.outdatedPortals.clear();
+    this.removedCIDs.clear();
+    this.startPatch();
+  }
+  /** Copies all locked elements of the view. Must run before each patch. */
+  prepare() {
+    dom_default.all(document, `[${PHX_REF_LOCK}]`).forEach((el) => {
+      if (el.hasAttribute(PHX_SESSION) || !this.view.ownsElement(el))
+        return;
+      const outermost = this.outermostLock(el) || el;
+      if (!this.copies.has(outermost))
+        this.create(outermost);
+    });
+  }
+  /**
+   * Creates the copy. Copies of locked elements inside of it become a part of it.
+   *
+   * Example: `#inner` was locked first and received diffs into its own copy; later `#outer`
+   * around it is locked. Creating `#outer`'s copy merges `#inner`'s copy into it so there
+   * is still only one copy for the outermost lock.
+   */
+  create(el) {
+    copyDocument ||= document.implementation.createHTMLDocument("");
+    const merged = [];
+    const copy = this.clone(el, merged);
+    this.copies.set(el, copy);
+    merged.forEach((inner) => {
+      if (this.touched.has(inner) || this.aroundTouched.has(inner)) {
+        this.touchAround(inner);
+      }
+    });
+  }
+  clone(node, merged, isRoot = true) {
+    const doc2 = copyDocument;
+    if (!(node instanceof Element))
+      return doc2.importNode(node, true);
+    if (!isRoot) {
+      const own = this.copies.get(node);
+      if (own) {
+        this.copies.delete(node);
+        merged.push(own);
+        this.originals.set(own, node);
+        return own;
+      }
+      if (dom_default.private(node, "removing"))
+        return null;
+      if (node.hasAttribute(PHX_TELEPORTED_REF))
+        return null;
+    }
+    const isTemplate = node instanceof HTMLTemplateElement;
+    const copy = doc2.importNode(node, isTemplate);
+    this.originals.set(copy, node);
+    if (node.hasAttribute(PHX_STREAM_REF)) {
+      const ref = node.getAttribute(PHX_STREAM_REF);
+      dom_default.putSticky(
+        copy,
+        PHX_STREAM_REF,
+        (el) => el.setAttribute(PHX_STREAM_REF, ref)
+      );
+    }
+    if (dom_default.private(node, "clientsideIdAttribute")) {
+      dom_default.putPrivate(copy, "clientsideIdAttribute", true);
+    }
+    if (!isTemplate && (isRoot || !isNestedView(node))) {
+      node.childNodes.forEach((child) => {
+        const childCopy = this.clone(child, merged, false);
+        if (childCopy)
+          copy.appendChild(childCopy);
+      });
+    }
+    ElementRef.clear(copy);
+    return copy;
+  }
+  /** The outermost locked element around the element, without the element itself. */
+  outermostLock(el) {
+    let outermost = null;
+    for (const parent of parents(el)) {
+      if (dom_default.isLocked(parent))
+        outermost = parent;
+    }
+    return outermost;
+  }
+  /** The locked elements with a copy in the element, including itself. */
+  lockedIn(root) {
+    if (this.copies.size === 0)
+      return [];
+    return [root, ...dom_default.all(root, `[${PHX_REF_LOCK}]`)].filter(
+      (el) => this.copies.has(el)
+    );
+  }
+  /** Drops the copies of all locked elements in an element that was removed. */
+  removeCopiesIn(root) {
+    return this.lockedIn(root).flatMap((locked) => {
+      const copy = this.copies.get(locked);
+      if (!copy)
+        return [];
+      this.copies.delete(locked);
+      return [copy, ...this.removeCopiesIn(copy)];
+    });
+  }
+  // Lookups on the server page
+  /**
+   * Whether `el` is inside a locked tree with a copy (or inside an outdated portal).
+   * The locked element itself is not outdated: it stands for the root of its copy on
+   * the server page, while its descendants are superseded by the copy's descendants.
+   */
+  isOutdated(el) {
+    let root = el;
+    for (const parent of parents(el)) {
+      if (this.copies.has(parent))
+        return true;
+      root = parent;
+    }
+    return this.outdatedPortals.has(root);
+  }
+  /** Finds elements on the server page. */
+  find(selector) {
+    if (this.isEmpty)
+      return dom_default.all(document, selector);
+    return this.findAll(selector).filter((el) => !this.isOutdated(el));
+  }
+  findAll(selector) {
+    const found = dom_default.all(document, selector);
+    this.copies.forEach((copy) => found.push(...dom_default.all(copy, selector)));
+    this.portals.forEach((root) => {
+      if (root.matches(selector))
+        found.push(root);
+      found.push(...dom_default.all(root, selector));
+    });
+    return found;
+  }
+  findComponent(cid) {
+    if (this.isEmpty)
+      return dom_default.findComponent(this.view.id, cid);
+    const el = dom_default.findComponent(this.view.id, cid);
+    if (el && !this.isOutdated(el))
+      return el;
+    return this.find(componentSelector(this.view.id, cid))[0] || null;
+  }
+  /**
+   * The given components that exist and that are not inside of another given one. Calls
+   * `onMissing` for the ones that don't exist.
+   */
+  findParentCIDs(cids, onMissing) {
+    if (this.isEmpty) {
+      return dom_default.findExistingParentCIDs(
+        this.view.id,
+        cids,
+        onMissing
+      );
+    }
+    const elements = /* @__PURE__ */ new Map();
+    const missing = new Set(cids);
+    const wanted = new Set(cids);
+    this.findComponents().forEach((el) => {
+      const cid = cidOf(el);
+      if (wanted.has(cid))
+        elements.set(el, cid);
+      missing.delete(cid);
+    });
+    missing.forEach(onMissing);
+    const found = /* @__PURE__ */ new Set();
+    elements.forEach((cid, el) => {
+      for (let p = this.serverParent(el); p; p = this.serverParent(p)) {
+        if (elements.has(p))
+          return;
+      }
+      found.add(cid);
+    });
+    return new Set(cids.filter((cid) => found.has(cid)));
+  }
+  /**
+   * Walks up the server page: when reaching the detached root of a copy, hops back to
+   * the locked element it represents so outer components recognize descendants in copies.
+   */
+  serverParent(el) {
+    if (el.parentElement)
+      return el.parentElement;
+    for (const [locked, copy] of this.copies) {
+      if (copy === el)
+        return locked;
+    }
+    return null;
+  }
+  /** The given components that don't exist. */
+  missingCIDs(cids) {
+    if (cids.length === 0)
+      return [];
+    const existing = new Set(this.findComponents().map(cidOf));
+    return cids.filter((cid) => !existing.has(cid));
+  }
+  findComponents() {
+    return this.find(`[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`);
+  }
+  /**
+   * Returns a function that finds the source of a portal on the server page. It searches
+   * the page only once, so it must not be used after the page changed.
+   */
+  sourceFinder() {
+    if (this.isEmpty)
+      return (id) => dom_default.findPortalTemplate(id);
+    let sources;
+    return (id) => {
+      sources ||= new Map(
+        this.find(`template[${PHX_PORTAL}]`).map((el) => [el.id, el])
+      );
+      return sources.get(id);
+    };
+  }
+  // Changes
+  /** Must be called for every element that a patch changes in a copy. */
+  touch(el) {
+    if (!el)
+      return;
+    this.touched.add(el);
+    this.touchAround(el);
+  }
+  touchAround(el) {
+    for (let parent = el.parentElement; parent && !this.aroundTouched.has(parent); parent = parent.parentElement) {
+      this.aroundTouched.add(parent);
+    }
+  }
+  isTouched(el) {
+    return this.touched.has(el);
+  }
+  isAroundTouched(el) {
+    return this.aroundTouched.has(el);
+  }
+  /**
+   * The children that a patch changed, or that contain such an element. Returns them with
+   * their element on the page.
+   */
+  touchedChildren(el) {
+    return Array.from(el.children).filter((child) => this.isTouched(child) || this.isAroundTouched(child)).flatMap((child) => {
+      const original = this.originals.get(child);
+      return original?.isConnected ? [[original, child]] : [];
+    });
+  }
+  // Elements that cross the border of a locked element
+  /** Makes the element a part of the copies. */
+  adopt(el) {
+    copyDocument.adoptNode(el);
+  }
+  /** Returns a new container for the nested LiveView, which can join again. */
+  emptyView(el) {
+    const copy = el.cloneNode(false);
+    ElementRef.clear(copy);
+    return copy;
+  }
+  /**
+   * Prepares an element from a copy to be shown on the page. Locked elements and nested
+   * LiveViews are still in use, so their live versions are swapped in instead of their
+   * copies. Returns the element to show.
+   */
+  show(el) {
+    if (this.isEmpty)
+      return el;
+    const version = this.outdatedVersion(el);
+    if (version && isKept(version)) {
+      this.showInstead(version, el);
+      return version;
+    }
+    dom_default.all(el, "*").forEach((child) => {
+      const version2 = el.contains(child) && this.outdatedVersion(child);
+      if (version2 && isKept(version2)) {
+        child.replaceWith(version2);
+        this.showInstead(version2, child);
+      }
+    });
+    return el;
+  }
+  /**
+   * Like `show`, and also removes any outdated visible versions of `el` and its
+   * descendants from the page before `el` is inserted.
+   *
+   * Example: a card moves out of a locked column into an unlocked column. Any still-locked
+   * element or nested LiveView inside it is kept from the live DOM, and the card's
+   * outdated visible node in the locked column is discarded (avoiding duplicate IDs).
+   */
+  showAndDiscard(el, onDiscarded) {
+    const shown = this.show(el);
+    if (this.isEmpty || shown !== el)
+      return shown;
+    [el, ...dom_default.all(el, "*")].forEach(
+      (child) => this.discardOutdated(child, onDiscarded)
+    );
+    return el;
+  }
+  /**
+   * Keeps the live `version` on the page instead of showing `el` from a copy:
+   * - Marks `version` in `kept` so `onShown` does not re-mount its hooks or views.
+   * - If `version` is a still-locked element (not a LiveView root), splits `el` out as
+   *   `version`'s own copy via `keepLocked`.
+   * - Otherwise `version` is a nested LiveView (`el` is just an empty placeholder in the
+   *   copy), so drop `el` and record `shownAs` in case morphdom later tries to move `el`.
+   */
+  showInstead(version, el) {
+    this.kept.add(version);
+    if (dom_default.isLocked(version) && !version.hasAttribute(PHX_SESSION)) {
+      this.keepLocked(version, el);
+    } else {
+      el.remove();
+      this.shownAs.set(el, version);
+    }
+  }
+  /**
+   * Keeps showing the locked element on the page and splits `el` (from a copy) out as
+   * its own copy. `shownAs` lets morphdom's `onBeforeNodeMoved` substitute `locked` if
+   * the same patch later tries to move `el`.
+   *
+   * Example: `#outer` unlocks while `#inner` inside it is still locked, or `#inner` moves
+   * out of `#outer` while `#inner` is still locked — `#inner` stays frozen on the page
+   * and its copy node becomes `#inner`'s own copy.
+   */
+  keepLocked(locked, el) {
+    copyDocument.adoptNode(el);
+    this.copies.set(locked, el);
+    this.shownAs.set(el, locked);
+  }
+  /** Returns what the element of a copy was replaced with when it was shown. */
+  replacementOf(el) {
+    return this.shownAs.get(el);
+  }
+  /** Whether `show` kept the element, or an element around it. */
+  isKept(el) {
+    return [...this.kept].some((version) => version.contains(el));
+  }
+  /**
+   * Removes the outdated version of an element that is on the page now.
+   *
+   * Example: an element is rendered in unlocked DOM (e.g. with a new tag, or after its
+   * old portal became outdated) while an older visible node with the same ID or CID still
+   * sits inside a locked tree. Removing it ensures IDs are never on the page twice.
+   */
+  discardOutdated(el, onDiscarded) {
+    let version;
+    while (version = this.outdatedVersion(el)) {
+      version.remove();
+      onDiscarded(version);
+    }
+  }
+  outdatedVersion(el) {
+    if (this.isEmpty)
+      return null;
+    for (const key of keysOf(el)) {
+      this.outdated ||= this.outdatedElements();
+      const version = this.outdated.get(key);
+      if (version?.parentNode && version !== el && this.isOutdated(version)) {
+        return version;
+      }
+    }
+    return null;
+  }
+  outdatedElements() {
+    const elements = /* @__PURE__ */ new Map();
+    [...this.copies.keys(), ...this.outdatedPortals].forEach((root) => {
+      [root, ...dom_default.all(root, "*")].forEach((el) => {
+        if (!this.isOutdated(el))
+          return;
+        keysOf(el).forEach((key) => elements.set(key, el));
+      });
+    });
+    return elements;
+  }
+  // Portals
+  /** Creates the root for portal content that is not on the page yet. */
+  createPortal(root) {
+    const el = copyDocument.adoptNode(createElementLike(root));
+    this.portals.set(root.id, el);
+    return el;
+  }
+  /**
+   * The sources of portals that only wait for their target.
+   *
+   * Example: `<template data-phx-portal="#slot">` is in unlocked DOM, but `#slot` only
+   * existed inside a locked copy when the portal was added. Once `#slot` appears on the
+   * page (from a diff or unlock), this returns the `<template>` so it can be teleported.
+   *
+   * Without this, a portal into a locked section would throw.
+   */
+  waitingSources() {
+    if (this.portals.size === 0)
+      return [];
+    const findSource = this.sourceFinder();
+    return [...this.portals.values()].flatMap((el) => {
+      const source = findSource(el.getAttribute(PHX_TELEPORTED_SRC));
+      return source && !isCopy(source) ? [source] : [];
+    });
+  }
+  /**
+   * Must be called after each patch. Returns whether there is new outdated content of
+   * portals. The server already removed it, see takeRemovedCIDs.
+   *
+   * Example: a portal `<template>` inside a locked element is removed (or replaced by a
+   * new portal with the same ID) by a diff. Its teleported content stays visible until
+   * unlock, but is no longer on the server page — so it is added to `outdatedPortals`,
+   * its component CIDs are queued for `takeRemovedCIDs()`, and any newly added element
+   * with the same ID can discard it.
+   */
+  updateOutdatedPortals() {
+    this.collectRemovedCIDs(this.removeUnusedPortals());
+    const previous = this.outdatedPortals;
+    this.outdatedPortals = /* @__PURE__ */ new Set();
+    if (this.isEmpty || this.view.portalElementIds.size === 0)
+      return false;
+    let count;
+    do {
+      count = this.outdatedPortals.size;
+      const findSource = this.sourceFinder();
+      this.view.portalElementIds.forEach((id) => {
+        const el = dom_default.findTeleported(id);
+        if (!el)
+          return;
+        const source = el.getAttribute(PHX_TELEPORTED_SRC);
+        const isReplaced = this.portals.has(id);
+        if (isReplaced || !findSource(source)) {
+          this.outdatedPortals.add(el);
+        }
+      });
+    } while (this.outdatedPortals.size > count);
+    this.outdated = null;
+    const added = [...this.outdatedPortals].filter((el) => !previous.has(el));
+    this.collectRemovedCIDs(added);
+    return added.length > 0;
+  }
+  /**
+   * Drops content that waits for a source which was removed again. Returns the removed
+   * roots (and any copies inside them) that have no other place on the server page.
+   *
+   * Example: a portal `<template>` was added inside a locked element (so its content
+   * waited in `this.portals`), and a later diff removed that `<template>` before unlock.
+   */
+  removeUnusedPortals() {
+    const removed = [];
+    let size;
+    do {
+      size = this.portals.size;
+      if (size === 0)
+        break;
+      const findSource = this.sourceFinder();
+      this.portals.forEach((root, id) => {
+        const source = root.getAttribute(PHX_TELEPORTED_SRC);
+        if (findSource(source))
+          return;
+        this.portals.delete(id);
+        removed.push(root, ...this.removeCopiesIn(root));
+      });
+    } while (this.portals.size < size);
+    return removed;
+  }
+  /** The component CIDs in portals that became outdated since the last call. */
+  takeRemovedCIDs() {
+    const cids = [...this.removedCIDs];
+    this.removedCIDs.clear();
+    return cids;
+  }
+  collectRemovedCIDs(roots) {
+    if (roots.length === 0)
+      return;
+    const selector = `[${PHX_VIEW_REF}="${this.view.id}"][${PHX_COMPONENT}]`;
+    roots.forEach((root) => {
+      if (root.matches(selector))
+        this.removedCIDs.add(cidOf(root));
+      dom_default.all(root, selector).forEach((el) => this.removedCIDs.add(cidOf(el)));
+    });
+  }
+};
+var createElementLike = (el) => document.createElementNS(el.namespaceURI, el.localName);
+var isNestedView = (el) => dom_default.isPhxChild(el) || el.hasAttribute(PHX_STICKY);
+var isKept = (el) => dom_default.isLocked(el) || isNestedView(el);
+var keysOf = (el) => {
+  const cid = el.getAttribute(PHX_COMPONENT);
+  const magicId = el.getAttribute(PHX_MAGIC_ID);
+  const keys = cid ? [`component ${cid}`] : [];
+  if (el.id && !dom_default.private(el, "clientsideIdAttribute")) {
+    keys.push(`#${el.id}`);
+  }
+  return keys.length === 0 && magicId ? [`magic ${magicId}`] : keys;
+};
+var cidOf = (el) => parseInt(el.getAttribute(PHX_COMPONENT));
+var componentSelector = (viewId, cid) => `[${PHX_VIEW_REF}="${viewId}"][${PHX_COMPONENT}="${cid}"]`;
+function* parents(el) {
+  while (el.parentElement && !el.hasAttribute(PHX_TELEPORTED_REF) && !el.parentElement.hasAttribute(PHX_SESSION)) {
+    el = el.parentElement;
+    yield el;
+  }
+}
 
 // js/phoenix_live_view/dom_post_morph_restorer.ts
 var DOMPostMorphRestorer = class {
@@ -2535,6 +3075,10 @@ var index_default = morphdom;
 var DOMPatch = class {
   constructor(view, container, html, streams, targetCID, opts = {}) {
     this.streamComponentRestore = /* @__PURE__ */ new Map();
+    this.discarded = /* @__PURE__ */ new Set();
+    // Whether this patch added or removed a portal <template>. Unlocking many copies in a
+    // row skips full-page portal scans unless portal sources actually changed.
+    this.hasOtherPortals = false;
     this.view = view;
     this.liveSocket = view.liveSocket;
     this.container = container;
@@ -2545,15 +3089,16 @@ var DOMPatch = class {
     this.targetCID = targetCID;
     this.pendingRemoves = [];
     this.phxRemove = this.liveSocket.binding("remove");
-    this.targetContainer = targetCID ? dom_default.getComponent(this.view.id, targetCID) : container;
+    this.targetContainer = targetCID ? view.copies.findComponent(targetCID) : container;
     this.beforeUpdatedCallbacks = [];
     this.afterAddedCallbacks = [];
     this.afterUpdatedCallbacks = [];
     this.afterPhxChildAddedCallbacks = [];
     this.afterDiscardedCallbacks = [];
     this.afterTransitionsDiscardedCallbacks = [];
-    this.withChildren = opts.withChildren || opts.undoRef !== void 0 || false;
-    this.undoRef = opts.undoRef ?? null;
+    this.fromCopy = opts.fromCopy || false;
+    this.withChildren = opts.withChildren || this.fromCopy;
+    this.copies = view.copies;
   }
   beforeUpdated(callback) {
     this.beforeUpdatedCallbacks.push(callback);
@@ -2586,13 +3131,8 @@ var DOMPatch = class {
   perform(isJoinPatch) {
     const { view, liveSocket, html, container } = this;
     const reportError = (code, message, metadata, context) => view.logError(code, message, metadata, context);
-    let targetContainer = this.targetContainer;
-    if (this.targetCID) {
-      const componentTarget = this.componentPatchTarget(targetContainer);
-      if (!componentTarget)
-        return;
-      targetContainer = componentTarget;
-    }
+    const targetContainer = this.targetContainer;
+    this.copies.startPatch(this.fromCopy);
     const focused = liveSocket.getActiveElement();
     const { selectionStart, selectionEnd } = focused && dom_default.hasSelectionRange(focused) ? focused : {};
     const phxUpdate = liveSocket.binding(PHX_UPDATE);
@@ -2604,7 +3144,35 @@ var DOMPatch = class {
     const updates = [];
     const appendPrependUpdates = [];
     let portalTemplates = [];
+    let copyPatches = [];
+    let shown = [];
+    const copies = this.copies;
     let externalFormTriggered = null;
+    const onShown = (el) => {
+      if (copies.isKept(el))
+        return;
+      copies.discardOutdated(el, (el2) => this.discard(el2));
+      if (dom_default.isPortalTemplate(el)) {
+        portalTemplates.push([el, false]);
+        this.hasOtherPortals = true;
+      }
+      if (el instanceof HTMLImageElement && el.srcset) {
+        el.srcset = el.srcset;
+      } else if (el instanceof HTMLVideoElement && el.autoplay) {
+        el.play();
+      }
+      if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
+        externalFormTriggered = el;
+      }
+      if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
+        this.trackAfterPhxChildAdded(el);
+      }
+      if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
+        el = this.handleRuntimeHook(el, html);
+      }
+      added.push(el);
+    };
+    const indexInstead = this.indexInstead();
     const morph = (targetContainer2, source, withChildren = this.withChildren, options = {}) => {
       const morphCallbacks = {
         // normally, we are running with childrenOnly, as the patch HTML for a LV
@@ -2627,35 +3195,55 @@ var DOMPatch = class {
           }
           return node.id || node.getAttribute(PHX_MAGIC_ID);
         },
-        // skip indexing from children when container is stream
+        // Skip indexing stream children on normal diffs (which only send deltas).
+        // When applying a copy (`fromCopy`), the copy holds the full list and order, so
+        // morphdom must index existing rows to reorder and prune them in place.
         skipFromChildren: (from) => {
-          return from.getAttribute(phxUpdate) === PHX_STREAM;
+          return !this.fromCopy && from.getAttribute(phxUpdate) === PHX_STREAM;
+        },
+        onBeforeNodeMoved: (node, newParent) => {
+          if (!(node instanceof Element))
+            return node;
+          const replacement = copies.replacementOf(node);
+          if (replacement)
+            return replacement;
+          if (!isCopy(node) && isCopy(newParent))
+            return this.moveToCopy(node);
+          if (isCopy(node) && !isCopy(newParent)) {
+            const el = copies.showAndDiscard(node, (el2) => this.discard(el2));
+            if (el === node)
+              shown.push(el, ...dom_default.all(el, "*"));
+            return el;
+          }
+          return node;
         },
         // tell morphdom how to add a child
-        addChild: (parent, child) => {
+        addChild: (parent2, child) => {
+          if (isCopy(parent2))
+            copies.touch(parent2);
           const { ref, streamAt } = this.getStreamInsert(child);
           if (ref === void 0) {
-            return parent.appendChild(child);
+            return parent2.appendChild(child);
           }
           this.setStreamRef(child, ref);
           if (streamAt === 0) {
-            parent.insertAdjacentElement("afterbegin", child);
+            parent2.insertAdjacentElement("afterbegin", child);
           } else if (streamAt === -1) {
-            const lastChild = parent.lastElementChild;
+            const lastChild = parent2.lastElementChild;
             if (lastChild && !lastChild.hasAttribute(PHX_STREAM_REF)) {
-              const nonStreamChild = parent.querySelector(
+              const nonStreamChild = parent2.querySelector(
                 `:scope > :not([${PHX_STREAM_REF}])`
               );
-              parent.insertBefore(child, nonStreamChild);
+              parent2.insertBefore(child, nonStreamChild);
             } else {
-              parent.appendChild(child);
+              parent2.appendChild(child);
             }
           } else if (streamAt > 0) {
-            const sibling = parent.children[streamAt] ?? null;
-            parent.insertBefore(child, sibling);
+            const sibling = parent2.children[streamAt] ?? null;
+            parent2.insertBefore(child, sibling);
           }
         },
-        onBeforeNodeAdded: (el) => {
+        onBeforeNodeAdded: (el, parent2) => {
           if (!(el instanceof Element)) {
             return el;
           }
@@ -2663,11 +3251,19 @@ var DOMPatch = class {
             return false;
           }
           dom_default.maintainPrivateHooks(el, el, phxViewportTop, phxViewportBottom);
+          if (this.fromCopy) {
+            return copies.show(el);
+          }
           const restore = (el2) => {
-            const kept = this.streamComponentRestore.get(el2.id);
+            let kept = this.streamComponentRestore.get(el2.id);
             if (!kept)
               return el2;
             this.streamComponentRestore.delete(el2.id);
+            if (isCopy(parent2) && !isCopy(kept)) {
+              kept = this.moveToCopy(kept);
+            } else if (isCopy(kept) && !isCopy(parent2)) {
+              kept = copies.showAndDiscard(kept, (el3) => this.discard(el3));
+            }
             return morph(kept, el2, true);
           };
           if (this.streamComponentRestore.size && el.firstElementChild) {
@@ -2681,28 +3277,18 @@ var DOMPatch = class {
         },
         onNodeAdded: (el) => {
           if (!(el instanceof Element)) {
-            added.push(el);
+            if (!isCopy(el))
+              added.push(el);
             return;
           }
           this.maybeReOrderStream(el, true);
-          if (dom_default.isPortalTemplate(el)) {
-            portalTemplates.push(el);
+          if (isCopy(el)) {
+            if (dom_default.isPortalTemplate(el))
+              portalTemplates.push([el, true]);
+            copies.touch(el);
+          } else {
+            onShown(el);
           }
-          if (el instanceof HTMLImageElement && el.srcset) {
-            el.srcset = el.srcset;
-          } else if (el instanceof HTMLVideoElement && el.autoplay) {
-            el.play();
-          }
-          if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
-            externalFormTriggered = el;
-          }
-          if (dom_default.isPhxChild(el) && view.ownsElement(el) || dom_default.isPhxSticky(el) && view.ownsElement(el.parentNode)) {
-            this.trackAfterPhxChildAdded(el);
-          }
-          if (el.nodeName === "SCRIPT" && el.hasAttribute(PHX_RUNTIME_HOOK)) {
-            el = this.handleRuntimeHook(el, source);
-          }
-          added.push(el);
         },
         onNodeDiscarded: (el) => this.onNodeDiscarded(el),
         onBeforeNodeDiscarded: (el) => {
@@ -2712,7 +3298,7 @@ var DOMPatch = class {
           if (el.getAttribute(PHX_PRUNE) !== null) {
             return true;
           }
-          if (el.parentElement !== null && el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
+          if (!this.fromCopy && el.parentElement !== null && el.id && dom_default.isPhxUpdate(el.parentElement, phxUpdate, [
             PHX_STREAM,
             "append",
             "prepend"
@@ -2728,7 +3314,10 @@ var DOMPatch = class {
           if (this.skipCIDSibling(el)) {
             return false;
           }
-          if (dom_default.isPortalTemplate(el)) {
+          if (isCopy(el)) {
+            return true;
+          }
+          if (dom_default.isPortalTemplate(el) && copies.isEmpty) {
             const teleportedEl = dom_default.findTeleported(
               el.content.firstElementChild?.id || ""
             );
@@ -2744,10 +3333,31 @@ var DOMPatch = class {
           if (dom_default.isNowTriggerFormExternal(el, phxTriggerExternal)) {
             externalFormTriggered = el;
           }
-          updates.push(el);
+          if (!isCopy(el))
+            updates.push(el);
           this.maybeReOrderStream(el, false);
         },
         onBeforeElUpdated: (fromEl, toEl) => {
+          if (this.fromCopy) {
+            const ref = toEl.getAttribute(PHX_STREAM_REF);
+            if (ref && ref !== fromEl.getAttribute(PHX_STREAM_REF)) {
+              this.setStreamRef(fromEl, ref);
+            }
+            if (dom_default.isLocked(fromEl) && !fromEl.hasAttribute(PHX_SESSION)) {
+              copies.keepLocked(fromEl, toEl);
+              return false;
+            }
+            if (!copies.isTouched(toEl)) {
+              copyPatches.push(...copies.touchedChildren(toEl));
+              return false;
+            }
+          }
+          const copy = copies.copies.get(fromEl);
+          if (copy) {
+            copyPatches.push([copy, toEl]);
+            this.maybeReOrderStream(fromEl);
+            return false;
+          }
           dom_default.syncPendingAttrs(fromEl, toEl);
           dom_default.maintainPrivateHooks(
             fromEl,
@@ -2759,11 +3369,11 @@ var DOMPatch = class {
           const isFocusedFormEl = focused && fromEl.isSameNode(focused) && dom_default.isEditableInput(fromEl);
           const focusedSelectChanged = isFocusedFormEl && this.isChangedSelect(fromEl, toEl);
           if (this.skipCIDSibling(toEl)) {
-            this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
-            this.copyNestedPrivateLock(fromEl, toEl);
             this.maybeReOrderStream(fromEl);
             return false;
           }
+          if (isCopy(fromEl))
+            copies.touch(fromEl);
           if (dom_default.isPhxSticky(fromEl)) {
             [PHX_SESSION, PHX_STATIC, PHX_ROOT_ID].map((attr) => [
               attr,
@@ -2781,17 +3391,14 @@ var DOMPatch = class {
             dom_default.mergeAttrs(fromEl, toEl, {
               isIgnored: dom_default.isIgnored(fromEl, phxUpdate)
             });
-            updates.push(fromEl);
+            if (!isCopy(fromEl))
+              updates.push(fromEl);
             dom_default.applyStickyOperations(fromEl);
             return false;
           }
           if (fromEl.type === "number" && fromEl.validity && fromEl.validity.badInput) {
             return false;
           }
-          if (!dom_default.isPhxChild(toEl) && this.copyNestedPrivateLock(fromEl, toEl)) {
-            return false;
-          }
-          fromEl = this.maybeCloneLockedElement(fromEl, isFocusedFormEl);
           if (dom_default.isPhxChild(toEl)) {
             const prevSession = fromEl.getAttribute(PHX_SESSION);
             dom_default.mergeAttrs(fromEl, toEl, { exclude: [PHX_STATIC] });
@@ -2804,7 +3411,7 @@ var DOMPatch = class {
           }
           dom_default.copyPrivates(toEl, fromEl);
           if (dom_default.isPortalTemplate(toEl)) {
-            portalTemplates.push(toEl);
+            portalTemplates.push([toEl, isCopy(fromEl)]);
             fromEl.content.replaceChildren(toEl.content.cloneNode(true));
             fromEl.setAttribute(PHX_PORTAL, toEl.getAttribute(PHX_PORTAL));
             return false;
@@ -2820,7 +3427,7 @@ var DOMPatch = class {
             if (focusedSelectChanged) {
               fromEl.blur();
             }
-            if (dom_default.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
+            if (!this.fromCopy && dom_default.isPhxUpdate(toEl, phxUpdate, ["append", "prepend"])) {
               appendPrependUpdates.push(
                 new DOMPostMorphRestorer(
                   fromEl,
@@ -2832,16 +3439,24 @@ var DOMPatch = class {
             dom_default.syncAttrsToProps(toEl);
             dom_default.applyStickyOperations(toEl);
             this.trackBeforeUpdated(fromEl, toEl);
-            return fromEl;
+            return true;
           }
         }
       };
-      return index_default(targetContainer2, source, {
+      const parent = targetContainer2.parentElement;
+      const root = index_default(targetContainer2, source, {
         ...morphCallbacks,
+        indexInstead,
         ...options
       });
+      if (isCopy(targetContainer2) && targetContainer2.parentElement !== parent) {
+        copies.touch(parent);
+      }
+      return root;
     };
-    this.trackBeforeUpdated(container, container);
+    if (!isCopy(targetContainer)) {
+      this.trackBeforeUpdated(container, container);
+    }
     liveSocket.time("morphdom", () => {
       this.streams.forEach(([ref, inserts, , reset]) => {
         inserts.forEach(([key, streamAt, limit, updateOnly]) => {
@@ -2850,38 +3465,83 @@ var DOMPatch = class {
       });
       this.streams.forEach(([ref, , deleteIds, reset]) => {
         if (reset !== void 0) {
-          dom_default.all(document, `[${PHX_STREAM_REF}="${ref}"]`, (child) => {
-            this.removeStreamChildElement(child);
-          });
+          copies.find(`[${PHX_STREAM_REF}="${ref}"]`).forEach((child) => this.removeStreamChildElement(child));
         }
+        let itemsInCopies;
         deleteIds.forEach((id) => {
-          const child = document.getElementById(id);
+          let child = document.getElementById(id);
+          if (!copies.isEmpty && (!child || copies.isOutdated(child))) {
+            itemsInCopies ||= new Map(
+              copies.find(`[${PHX_STREAM_REF}="${ref}"]`).map((el) => [el.id, el])
+            );
+            child = itemsInCopies.get(id);
+          }
           if (child) {
             this.removeStreamChildElement(child);
           }
         });
       });
       if (isJoinPatch) {
-        dom_default.all(this.container, `[${phxUpdate}=${PHX_STREAM}]`).filter((el) => this.view.ownsElement(el)).forEach((el) => {
+        copies.find(`[${phxUpdate}=${PHX_STREAM}]`).filter(
+          (el) => isCopy(el) || this.container.contains(el) && this.view.ownsElement(el)
+        ).map((el) => copies.copies.get(el) || el).forEach((el) => {
           Array.from(el.children).forEach((child) => {
             this.removeStreamChildElement(child, true);
           });
         });
       }
       morph(targetContainer, html, this.withChildren, {
-        indexInstead: this.teleportedElements(),
         onBeforeCleanup: (morph2, getPendingRemoval) => {
-          while (portalTemplates.length > 0) {
-            const templates = portalTemplates;
-            portalTemplates = [];
-            templates.forEach(
-              (el) => this.teleport(el, morph2, getPendingRemoval)
+          const isHandled = new Set(added);
+          const teleport = (el, isInCopy, isCurrent) => {
+            if (!isInCopy && getPendingRemoval(el))
+              return;
+            const teleported = this.teleport(
+              el,
+              isInCopy,
+              morph2,
+              getPendingRemoval,
+              isCurrent
             );
-          }
+            if (teleported) {
+              shown.push(teleported, ...dom_default.all(teleported, "*"));
+            }
+          };
+          const hasWork = () => copyPatches.length + portalTemplates.length + shown.length > 0;
+          let waiting;
+          do {
+            while (hasWork()) {
+              const patches = copyPatches;
+              const templates = portalTemplates;
+              [copyPatches, portalTemplates] = [[], []];
+              patches.forEach(([copy, toEl]) => morph2(copy, toEl));
+              templates.forEach(([el, isInCopy]) => teleport(el, isInCopy));
+              const elements = shown;
+              shown = [];
+              elements.forEach((el) => {
+                if (!el.isConnected || isHandled.has(el))
+                  return;
+                isHandled.add(el);
+                onShown(el);
+              });
+            }
+            waiting = copies.portals.size;
+            copies.waitingSources().forEach((el) => teleport(el, false, true));
+          } while (hasWork() || copies.portals.size < waiting);
         }
       });
       this.streamComponentRestore.forEach((el) => this.discard(el));
+      if (this.fromCopy && !this.hasOtherPortals && copies.portals.size === 0) {
+        return;
+      }
       this.removeUnusedPortals().forEach((el) => this.discard(el));
+      if (copies.updateOutdatedPortals()) {
+        added.forEach((el) => {
+          if (el instanceof Element && el.isConnected) {
+            copies.discardOutdated(el, (el2) => this.discard(el2));
+          }
+        });
+      }
     });
     if (liveSocket.isDebugEnabled()) {
       detectDuplicateIds(reportError);
@@ -2908,7 +3568,7 @@ var DOMPatch = class {
       () => dom_default.restoreFocus(focused, selectionStart, selectionEnd)
     );
     dom_default.dispatchEvent(document, "phx:update");
-    added.forEach((el) => this.trackAfterAdded(el));
+    added.forEach((el) => isCopy(el) || this.trackAfterAdded(el));
     updates.forEach((el) => this.trackAfterUpdated(el));
     this.transitionPendingRemoves();
     if (externalFormTriggered) {
@@ -2932,6 +3592,8 @@ var DOMPatch = class {
     return true;
   }
   trackBeforeUpdated(fromEl, toEl) {
+    if (isCopy(fromEl))
+      return;
     this.beforeUpdatedCallbacks.forEach((cb) => cb(fromEl, toEl));
   }
   trackAfterAdded(el) {
@@ -2950,22 +3612,63 @@ var DOMPatch = class {
     this.afterTransitionsDiscardedCallbacks.forEach((cb) => cb(els));
   }
   onNodeDiscarded(el) {
-    if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el)) {
+    if (this.discarded.has(el))
+      return;
+    this.discarded.add(el);
+    if (dom_default.isPortalTemplate(el))
+      this.hasOtherPortals = true;
+    const copy = this.copies.copies.get(el);
+    if (copy) {
+      this.copies.copies.delete(el);
+      this.discard(el);
+      this.discard(copy);
+    }
+    if (!isCopy(el) && (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el))) {
       this.liveSocket.destroyViewByEl(el);
     }
     this.trackAfterDiscarded(el);
   }
   // Discards an element with everything in it, as morphdom only reports its own nodes.
   discard(el) {
-    this.nestedViews(el).forEach((child) => this.onNodeDiscarded(child));
+    if (el.querySelector(`template[${PHX_PORTAL}]`))
+      this.hasOtherPortals = true;
+    this.copies.lockedIn(el).filter((locked) => locked !== el).forEach((locked) => this.onNodeDiscarded(locked));
+    if (!isCopy(el)) {
+      this.nestedViews(el).forEach((child) => this.onNodeDiscarded(child));
+    }
     this.onNodeDiscarded(el);
+    this.trackAfterDiscarded(el);
   }
   nestedViews(el) {
     return dom_default.all(el, `[${PHX_SESSION}]`).filter(
       (child) => this.view.ownsElement(child) || dom_default.isPhxSticky(child) && this.view.ownsElement(child.parentNode)
     );
   }
+  // The element leaves the page until the lock is released. Its hooks and nested
+  // LiveViews end now and start again when it is shown.
+  moveToCopy(el) {
+    const leave = (view) => {
+      const empty = this.copies.emptyView(view);
+      view.replaceWith(empty);
+      this.onNodeDiscarded(view);
+      return empty;
+    };
+    if (dom_default.isPhxChild(el) || dom_default.isPhxSticky(el))
+      return leave(el);
+    this.nestedViews(el).forEach(leave);
+    [el, ...dom_default.all(el, "*")].forEach((child) => {
+      const hook = this.view.getHook(child);
+      if (hook)
+        this.view.destroyHook(hook);
+      dom_default.deletePrivate(child, "custom-el-hook");
+      dom_default.deletePrivate(child, "mounted");
+    });
+    this.copies.adopt(el);
+    return el;
+  }
   maybePendingRemove(node) {
+    if (isCopy(node))
+      return false;
     if (dom_default.private(node, "removing"))
       return true;
     if (node.getAttribute && node.getAttribute(this.phxRemove) !== null) {
@@ -2977,7 +3680,9 @@ var DOMPatch = class {
     }
   }
   removeStreamChildElement(child, force = false) {
-    if (!force && !this.view.ownsElement(child)) {
+    if (isCopy(child)) {
+      this.copies.touch(child.parentElement);
+    } else if (!force && !this.view.ownsElement(child)) {
       return;
     }
     if (this.streamInserts[child.id]) {
@@ -3067,21 +3772,26 @@ var DOMPatch = class {
     }
   }
   // Removes teleported elements whose source is not in the view any more. They can
-  // contain the source of others.
+  // contain the source of others. Returns them and the copies in them.
   removeUnusedPortals() {
-    const { view } = this;
+    const { copies, view } = this;
     const removed = [];
+    if (view.portalElementIds.size === 0)
+      return removed;
     let count;
     do {
       count = removed.length;
+      const findSource = copies.sourceFinder();
       view.portalElementIds.forEach((id) => {
         const el = dom_default.findTeleported(id);
         const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
-        if (!el || !srcId || dom_default.findPortalTemplate(srcId))
+        if (!el || !srcId)
+          return;
+        if (dom_default.findPortalTemplate(srcId) || findSource(srcId))
           return;
         el.remove();
         view.dropPortalElementId(id);
-        removed.push(el);
+        removed.push(el, ...copies.removeCopiesIn(el));
       });
     } while (removed.length > count);
     return removed;
@@ -3095,9 +3805,14 @@ var DOMPatch = class {
           views.forEach((view) => liveSocket.destroyViewByEl(view));
           el.remove();
         });
+        const removed = pendingRemoves.concat(
+          pendingRemoves.flatMap((el) => this.copies.removeCopiesIn(el))
+        );
         const portals = this.removeUnusedPortals();
+        removed.push(...portals);
         portals.forEach((el) => this.discard(el));
-        this.trackAfterTransitionsDiscarded(pendingRemoves.concat(portals));
+        removed.push(...this.copies.removeUnusedPortals());
+        this.trackAfterTransitionsDiscarded(removed);
       });
     }
   }
@@ -3114,74 +3829,72 @@ var DOMPatch = class {
   skipCIDSibling(el) {
     return el.nodeType === Node.ELEMENT_NODE && el.hasAttribute(PHX_SKIP);
   }
-  componentPatchTarget(target, boundary = null) {
-    let outermostLock = null;
-    for (let lock = target.parentElement?.closest(`[${PHX_REF_LOCK}]`); lock && lock !== boundary; lock = lock.parentElement?.closest(`[${PHX_REF_LOCK}]`)) {
-      if (boundary === null && !this.view.ownsElement(lock))
-        break;
-      outermostLock = lock;
-    }
-    if (!outermostLock)
-      return target;
-    const clone2 = this.maybeCloneLockedElement(outermostLock, false);
-    const component = dom_default.findComponent(this.view.id, this.targetCID, clone2);
-    return component ? this.componentPatchTarget(component, clone2) : null;
-  }
-  maybeCloneLockedElement(fromEl, isFocusedFormEl) {
-    if (!fromEl.hasAttribute(PHX_REF_SRC))
-      return fromEl;
-    const ref = new ElementRef(fromEl);
-    if (!fromEl.hasAttribute(PHX_REF_LOCK) || this.undoRef !== null && ref.isLockUndoneBy(this.undoRef)) {
-      return fromEl;
-    }
-    dom_default.applyStickyOperations(fromEl);
-    const clone2 = fromEl.hasAttribute(PHX_REF_LOCK) ? dom_default.private(fromEl, PHX_REF_LOCK) || fromEl.cloneNode(true) : null;
-    if (!clone2)
-      return fromEl;
-    dom_default.putPrivate(fromEl, PHX_REF_LOCK, clone2);
-    return isFocusedFormEl ? fromEl : clone2;
-  }
-  copyNestedPrivateLock(fromEl, toEl) {
-    if (this.undoRef === null || !dom_default.private(toEl, PHX_REF_LOCK))
-      return false;
-    dom_default.putPrivate(fromEl, PHX_REF_LOCK, dom_default.private(toEl, PHX_REF_LOCK));
-    if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
-      fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
-      fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
-    }
-    return true;
-  }
-  // Teleported elements belong to the same tree as their source, so elements can move
-  // between them and the rest of the view.
-  teleportedElements() {
-    const { view } = this;
-    if (view.portalElementIds.size === 0)
+  // Teleported elements belong to the same tree as their source, and copies replace the
+  // content of locked elements. Elements can move between all of them.
+  indexInstead() {
+    const { copies, view } = this;
+    if (this.fromCopy)
       return;
-    const trees = /* @__PURE__ */ new Map();
+    if (copies.isEmpty && view.portalElementIds.size === 0)
+      return;
+    const trees = new Map(copies.copies);
+    const findSource = copies.sourceFinder();
     view.portalElementIds.forEach((id) => {
       const el = dom_default.findTeleported(id);
       const srcId = el?.getAttribute(PHX_TELEPORTED_SRC);
       if (!el || !srcId)
         return;
-      const template = dom_default.findPortalTemplate(srcId);
+      const template = findSource(srcId);
+      if (template)
+        trees.set(template, el);
+    });
+    copies.portals.forEach((el) => {
+      const srcId = el.getAttribute(PHX_TELEPORTED_SRC);
+      const template = findSource(srcId);
       if (template)
         trees.set(template, el);
     });
     return trees;
   }
-  teleport(el, morph, getPendingRemoval) {
+  /**
+   * Teleports a `<template data-phx-portal>`'s content into its target container, or
+   * holds it in `copies.portals` while its source or target is locked.
+   * Returns the newly shown element if it was waiting in `copies.portals` (for `onShown`).
+   */
+  teleport(el, isInCopy, morph, getPendingRemoval, isCurrent = this.fromCopy) {
+    const { copies } = this;
+    const toTeleport = el.content.firstElementChild;
+    const waiting = toTeleport ? copies.portals.get(toTeleport.id) : void 0;
+    let teleported = toTeleport?.id ? dom_default.findTeleported(toTeleport.id) || document.getElementById(toTeleport.id) : null;
+    let outdated = null;
+    if (teleported && (waiting || copies.isOutdated(teleported))) {
+      outdated = teleported;
+      teleported = null;
+    }
     const targetSelector = el.getAttribute(PHX_PORTAL);
     const portalContainer = this.findPortalTarget(
       targetSelector,
       getPendingRemoval
     );
+    if (isInCopy || !portalContainer && copies.find(targetSelector).some(isCopy)) {
+      if (!isCurrent && toTeleport?.id && !this.skipCIDSibling(toTeleport)) {
+        this.teleportDeferred(
+          el,
+          toTeleport,
+          teleported,
+          waiting,
+          portalContainer,
+          morph
+        );
+      }
+      return;
+    }
     if (!portalContainer) {
       throw new Error(
         "portal target with selector " + targetSelector + " not found"
       );
     }
-    const toTeleport = el.content.firstElementChild;
-    if (toTeleport && this.skipCIDSibling(toTeleport)) {
+    if (this.skipCIDSibling(toTeleport)) {
       return;
     }
     if (!toTeleport?.id) {
@@ -3189,44 +3902,89 @@ var DOMPatch = class {
         "phx-portal template must have a single root element with ID!"
       );
     }
-    let portalTarget = dom_default.findTeleported(toTeleport.id) || document.getElementById(toTeleport.id);
-    if (!portalTarget) {
-      portalTarget = document.createElementNS(
-        toTeleport.namespaceURI,
-        toTeleport.localName
-      );
+    if (outdated) {
+      outdated.remove();
+      this.discard(outdated);
+    }
+    let portalTarget;
+    if (teleported) {
+      moveTo(portalContainer, teleported);
+      portalTarget = teleported;
+    } else if (waiting && this.fromCopy) {
+      copies.portals.delete(toTeleport.id);
+      portalTarget = createElementLike(toTeleport);
       portalContainer.appendChild(portalTarget);
-    } else if (portalTarget.parentNode !== portalContainer) {
+      morph(portalTarget, waiting);
+    } else if (waiting) {
+      copies.portals.delete(toTeleport.id);
+      portalTarget = copies.showAndDiscard(waiting, (el2) => this.discard(el2));
+      portalContainer.appendChild(portalTarget);
+    } else {
+      portalTarget = createElementLike(toTeleport);
       portalContainer.appendChild(portalTarget);
     }
-    this.morphTeleported(portalTarget, toTeleport, el, morph);
+    if (!isCurrent || !teleported && !waiting) {
+      this.morphTeleported(portalTarget, toTeleport, el, morph);
+    }
     this.view.pushPortalElementId(toTeleport.id);
+    return waiting && !this.fromCopy ? portalTarget : void 0;
   }
   /**
    * Finds the live portal target matching `selector`, ignoring elements that this patch
-   * is removing (unless they are fading out with `phx-remove`).
+   * is removing (unless they are fading out with `phx-remove`) and preferring an
+   * unlocked, non-outdated target over one inside a locked tree.
    */
   findPortalTarget(selector, getPendingRemoval) {
     const isStaying = (target) => {
       const removedEl = getPendingRemoval(target);
       return !removedEl || removedEl.hasAttribute(this.phxRemove);
     };
+    const isCurrentTarget = (target) => isStaying(target) && !this.copies.isOutdated(target);
     const first = document.querySelector(selector);
-    if (!first || isStaying(first))
+    if (!first || isCurrentTarget(first))
       return first;
-    return dom_default.all(document, selector).find(isStaying) || null;
+    const targets = dom_default.all(document, selector);
+    return targets.find(isCurrentTarget) || targets.find(isStaying) || null;
+  }
+  /**
+   * Handles a portal whose source or target is currently locked:
+   * - If its content is already teleported on the page, updates it immediately.
+   * - If a regular live element is becoming the portal content, moves it into `copies.portals`.
+   * - Otherwise creates or updates the detached waiting root in `copies.portals`.
+   */
+  teleportDeferred(template, toTeleport, teleported, waiting, portalContainer, morph) {
+    const { copies } = this;
+    if (teleported && !teleported.hasAttribute(PHX_TELEPORTED_REF)) {
+      if (teleported.nodeName === toTeleport.nodeName) {
+        waiting = this.moveToCopy(teleported);
+        copies.portals.set(toTeleport.id, waiting);
+      } else {
+        teleported.remove();
+        this.discard(teleported);
+      }
+      teleported = null;
+    }
+    if (teleported && portalContainer)
+      moveTo(portalContainer, teleported);
+    const target = teleported || waiting || copies.createPortal(toTeleport);
+    const root = this.morphTeleported(target, toTeleport, template, morph);
+    if (!teleported)
+      copies.portals.set(toTeleport.id, root);
   }
   morphTeleported(target, toTeleport, template, morph) {
     toTeleport.setAttribute(PHX_TELEPORTED_REF, this.view.id);
     toTeleport.setAttribute(PHX_TELEPORTED_SRC, template.id);
-    morph(target, toTeleport.cloneNode(true));
+    const root = morph(target, toTeleport.cloneNode(true));
     toTeleport.removeAttribute(PHX_TELEPORTED_REF);
     toTeleport.removeAttribute(PHX_TELEPORTED_SRC);
+    return root;
   }
   handleRuntimeHook(el, source) {
     const name = el.getAttribute(PHX_RUNTIME_HOOK);
     let nonce = el.hasAttribute("nonce") ? el.getAttribute("nonce") : null;
-    if (el.hasAttribute("nonce")) {
+    if (typeof source !== "string") {
+      nonce = el.nonce || nonce;
+    } else if (el.hasAttribute("nonce")) {
       const template = document.createElement("template");
       template.innerHTML = source;
       nonce = template.content.querySelector(`script[${PHX_RUNTIME_HOOK}="${CSS.escape(name)}"]`)?.getAttribute("nonce") ?? null;
@@ -3240,6 +3998,10 @@ var DOMPatch = class {
     el.replaceWith(script);
     return script;
   }
+};
+var moveTo = (container, el) => {
+  if (el.parentNode !== container)
+    container.appendChild(el);
 };
 
 // js/phoenix_live_view/rendered/modify_root.ts
@@ -4771,6 +5533,9 @@ var prependFormDataKey = (key, prefix) => {
 };
 var View = class _View {
   constructor(el, liveSocket, parentView, flash = null, liveReferer = null) {
+    this.copies = new LockCopies(this);
+    // elements that wait for the reply to an event of this view
+    this.refEls = /* @__PURE__ */ new Set();
     // replies with a diff that was not applied yet
     this.waitingReplies = 0;
     this.rendered = null;
@@ -4881,6 +5646,8 @@ var View = class _View {
     js_default.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
+    this.copies.clear();
+    this.releaseOtherViews();
     this.destroyed = true;
     this.activeUploaders.forEach((uploader) => uploader.cancel());
     this.activeUploaders.clear();
@@ -5084,12 +5851,30 @@ var View = class _View {
       });
     });
   }
+  // Elements of other views can wait for a reply of this view, which never arrives.
+  releaseOtherViews() {
+    if (this.liveSocket.unloaded)
+      return;
+    const els = this.findRefEls().filter((el) => !this.ownsElement(el));
+    this.refEls.clear();
+    if (els.length === 0)
+      return;
+    els.forEach((el) => ElementRef.clear(el));
+    queueMicrotask(() => this.liveSocket.applyCopies());
+  }
   dropPendingRefs() {
-    dom_default.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
+    this.findRefEls().forEach((el) => {
+      if (this.refEls.has(el) && !this.ownsElement(el)) {
+        return ElementRef.clear(el);
+      }
+      dom_default.deletePrivate(el, PHX_PENDING_REFS);
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
     });
+    this.refEls.clear();
+    this.copies.clear();
+    this.liveSocket.applyCopies();
   }
   onJoinComplete({ live_patch }, html, streams, events) {
     if (this.joinCount > 1 || this.parent && !this.parent.isJoinPending()) {
@@ -5181,6 +5966,7 @@ var View = class _View {
       }
     }
     this.attachTrueDocEl();
+    this.copies.prepare();
     const patch = new DOMPatch(this, this.el, html, streams, null);
     patch.markPrunableContentForRemoval();
     this.performPatch(patch, false, true);
@@ -5227,7 +6013,10 @@ var View = class _View {
     let phxChildrenAdded = false;
     const updatedHookIds = /* @__PURE__ */ new Set();
     const newHookIds = /* @__PURE__ */ new Set();
-    this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
+    const isInCopy = isCopy(patch.targetContainer);
+    if (!isInCopy) {
+      this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
+    }
     patch.afterAdded((el) => {
       this.liveSocket.triggerDOM("onNodeAdded", [el]);
       const phxViewportTop = this.binding(PHX_VIEWPORT_TOP);
@@ -5283,7 +6072,13 @@ var View = class _View {
     );
     patch.perform(isJoinPatch);
     this.afterElementsRemoved(removedEls, pruneCids);
-    this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
+    const removedFromPortals = this.copies.takeRemovedCIDs();
+    if (pruneCids && removedFromPortals.length > 0) {
+      this.maybePushComponentsDestroyed(removedFromPortals);
+    }
+    if (!isInCopy) {
+      this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
+    }
     return phxChildrenAdded;
   }
   afterElementsRemoved(elements, pruneCids) {
@@ -5435,13 +6230,13 @@ var View = class _View {
       }
       return false;
     }
+    this.copies.prepare();
     this.rendered.mergeDiff(diff);
     let phxChildrenAdded = false;
     if (this.rendered.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
         const hiddenCids = [];
-        const parentCids = dom_default.findExistingParentCIDs(
-          this.id,
+        const parentCids = this.copies.findParentCIDs(
           this.rendered.componentCIDs(diff),
           (cid) => hiddenCids.push(cid)
         );
@@ -5453,7 +6248,7 @@ var View = class _View {
             phxChildrenAdded = true;
           }
         });
-        hiddenCids.filter((cid) => !this.findComponentOrClone(cid)).forEach((cid) => this.rendered.resetRender(cid));
+        this.copies.missingCIDs(hiddenCids).forEach((cid) => this.rendered.resetRender(cid));
       });
     } else if (!isEmpty(diff)) {
       this.liveSocket.time("full patch complete", () => {
@@ -5898,12 +6693,12 @@ var View = class _View {
             this.waitingReplies++;
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
-                if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
-                }
+                const dispatchUndo = ref !== null && this.releaseRefs(ref, payload.event);
                 this.liveSocket.requestNextDOMUpdate(() => {
                   this.waitingReplies--;
                   this.update(diff, events);
+                  if (dispatchUndo)
+                    dispatchUndo();
                   finish(reply);
                 });
               });
@@ -5958,53 +6753,101 @@ var View = class _View {
     });
   }
   undoRefs(ref, phxEvent, onlyEls) {
-    if (!this.isConnected()) {
-      return;
-    }
-    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
-    if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      dom_default.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
-        }
-        dom_default.all(
-          parent,
-          selector,
-          (child) => this.undoElRef(child, ref, phxEvent)
-        );
-        this.undoElRef(parent, ref, phxEvent);
-      });
-    } else {
-      dom_default.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
-    }
+    this.releaseRefs(ref, phxEvent, onlyEls)();
   }
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      const patch = new DOMPatch(this, el, clonedTree, /* @__PURE__ */ new Set(), null, {
-        undoRef: ref
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      dom_default.all(
-        el,
-        `[${PHX_REF_SRC}="${this.refSrc()}"]`,
-        (child) => this.undoElRef(child, ref, phxEvent)
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
+  // Undoes the locks and loading states and applies the copies of elements that are not
+  // locked any more. Returns a function that dispatches the events for it.
+  releaseRefs(ref, phxEvent, onlyEls) {
+    if (!this.isConnected()) {
+      return () => {
+      };
+    }
+    let els = this.findRefEls();
+    if (onlyEls) {
+      const parents2 = new Set(onlyEls);
+      els = els.filter((parent) => parents2.has(parent)).flatMap((parent) => [
+        ...els.filter((el) => el !== parent && parent.contains(el)),
+        parent
+      ]);
+    }
+    const events = els.flatMap(
+      (el) => new ElementRef(el).undo(ref, phxEvent).map((event) => [el, event])
+    );
+    els.forEach((el) => {
+      if (!el.hasAttribute(PHX_REF_SRC))
+        this.refEls.delete(el);
+    });
+    this.liveSocket.applyCopies();
+    return () => events.forEach(([el, event]) => el.dispatchEvent(event));
+  }
+  // Elements can also be in a copy, or not on the page any more.
+  findRefEls() {
+    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const els = new Set(dom_default.all(document, selector));
+    this.refEls.forEach((el) => {
+      if (el.matches(selector))
+        els.add(el);
+      else
+        this.refEls.delete(el);
+    });
+    return Array.from(els);
+  }
+  /** Applies the copies of all elements that are not locked any more. */
+  applyCopies() {
+    const { copies } = this;
+    copies.startPatch();
+    const entries = [...copies.copies];
+    const inner = entries.filter(([el]) => isCopy(el));
+    const outer = entries.filter(([el]) => !isCopy(el));
+    [...inner, ...outer].forEach(([el, copy]) => {
+      if (dom_default.isLocked(el) || !copies.copies.has(el))
+        return;
+      if (!isCopy(el) && !el.isConnected)
+        return copies.copies.delete(el);
+      const outermost = copies.outermostLock(el);
+      if (isCopy(el)) {
+        copies.copies.delete(el);
+        el.replaceWith(copy);
+        copies.touch(copy);
+      } else if (outermost) {
+        copies.create(outermost);
+      } else {
+        copies.copies.delete(el);
+        if (!copies.isTouched(copy) && !copies.isAroundTouched(copy))
+          return;
+        const patch = new DOMPatch(this, el, copy, /* @__PURE__ */ new Set(), null, {
+          fromCopy: true
+        });
+        if (this.performPatch(patch, true))
+          this.joinNewChildren();
       }
     });
+    if (copies.copies.size === 0)
+      copies.clear();
+    this.eachChild((child) => child.applyCopies());
   }
   refSrc() {
     return this.el.id;
+  }
+  setRef(el, ref, { lock, loading }) {
+    const isTakenOver = el.hasAttribute(PHX_REF_SRC) && el.getAttribute(PHX_REF_SRC) !== this.refSrc();
+    el.setAttribute(PHX_REF_SRC, this.refSrc());
+    this.refEls.add(el);
+    if (loading || isTakenOver && el.hasAttribute(PHX_REF_LOADING)) {
+      ElementRef.setRef(el, "loading", ref);
+    }
+    if (lock || isTakenOver && dom_default.isLocked(el)) {
+      ElementRef.setRef(el, "lock", ref);
+    }
   }
   putRef(elements, phxEvent, eventType, opts = {}) {
     const newRef = this.ref++;
     const disableWith = this.binding(PHX_DISABLE_WITH);
     if (opts.loading) {
-      const loadingEls = dom_default.all(document, opts.loading).map((el) => {
-        return { el, lock: true, loading: true };
+      const loadingEls = dom_default.all(document, opts.loading).filter(
+        (el) => !el.hasAttribute(PHX_REF_SRC) || el.getAttribute(PHX_REF_SRC) === this.refSrc()
+      ).map((el) => {
+        return { el, lock: this.ownsElement(el), loading: true };
       });
       elements = elements.concat(loadingEls);
     }
@@ -6012,28 +6855,22 @@ var View = class _View {
       if (!lock && !loading) {
         throw new Error("putRef requires lock or loading");
       }
-      el.setAttribute(PHX_REF_SRC, this.refSrc());
-      if (loading) {
-        el.setAttribute(PHX_REF_LOADING, newRef.toString());
-      }
-      if (lock) {
-        el.setAttribute(PHX_REF_LOCK, newRef.toString());
-      }
+      this.setRef(el, newRef, { lock, loading });
       if (!loading || opts.submitter && !(el === opts.submitter || el === opts.form)) {
         continue;
       }
-      const lockCompletePromise = new Promise((resolve) => {
-        el.addEventListener(`phx:undo-lock:${newRef}`, () => resolve(detail), {
-          once: true
-        });
+      const undone = (kind, el2) => new Promise((resolve) => {
+        const name = `phx:undo-${kind}:${newRef}`;
+        const onUndo = (e) => {
+          if (e.target !== el2)
+            return;
+          el2.removeEventListener(name, onUndo);
+          resolve(detail);
+        };
+        el2.addEventListener(name, onUndo);
       });
-      const loadingCompletePromise = new Promise((resolve) => {
-        el.addEventListener(
-          `phx:undo-loading:${newRef}`,
-          () => resolve(detail),
-          { once: true }
-        );
-      });
+      const loadingCompletePromise = undone("loading", el);
+      const lockCompletePromise = lock ? undone("lock", el) : loadingCompletePromise;
       el.classList.add(`phx-${eventType}-loading`);
       const disableText = el.getAttribute(disableWith);
       if (disableText !== null) {
@@ -6064,18 +6901,10 @@ var View = class _View {
         lockComplete: lockCompletePromise,
         loadingComplete: loadingCompletePromise,
         lock: (lockEl) => {
-          return new Promise((resolve) => {
-            if (this.isAcked(newRef)) {
-              return resolve(detail);
-            }
-            lockEl.setAttribute(PHX_REF_LOCK, newRef);
-            lockEl.setAttribute(PHX_REF_SRC, this.refSrc());
-            lockEl.addEventListener(
-              `phx:undo-lock:${newRef}`,
-              () => resolve(detail),
-              { once: true }
-            );
-          });
+          if (this.isAcked(newRef))
+            return Promise.resolve(detail);
+          this.setRef(lockEl, newRef, { lock: true, loading: false });
+          return undone("lock", lockEl);
         }
       };
       if (opts.payload) {
@@ -6899,21 +7728,8 @@ var View = class _View {
       return acc;
     }, /* @__PURE__ */ Object.create(null));
   }
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  findComponentOrClone(cid, root = document) {
-    if (dom_default.findComponent(this.id, cid, root))
-      return true;
-    return dom_default.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone2 = dom_default.private(lock, PHX_REF_LOCK);
-      const owned = root !== document || this.ownsElement(lock);
-      return clone2 && owned && this.findComponentOrClone(cid, clone2);
-    });
-  }
   maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return dom_default.findComponent(this.id, cid) === null;
-    });
+    let willDestroyCIDs = this.copies.missingCIDs(destroyedCIDs);
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
         this.logError(
@@ -6939,9 +7755,7 @@ var View = class _View {
       }).then((result) => {
         if (result.type === "ok") {
           this.liveSocket.requestDOMUpdate(() => {
-            let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
-            });
+            let completelyDestroyCIDs = this.copies.missingCIDs(takeLatest());
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {
                 cids: completelyDestroyCIDs
@@ -7605,6 +8419,10 @@ var LiveSocket = class {
   /** @internal */
   withinOwners(childEl, callback) {
     this.owner(childEl, (view) => callback(view, childEl));
+  }
+  /** @internal Applies the copies of elements that are not locked any more. */
+  applyCopies() {
+    Object.values(this.roots).forEach((root) => root.applyCopies());
   }
   /** @internal */
   getViewByEl(el) {
