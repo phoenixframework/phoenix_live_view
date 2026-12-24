@@ -3064,6 +3064,12 @@ var DOMPatch = class {
     if (!fromEl.hasAttribute(PHX_REF_LOCK)) {
       fromEl.setAttribute(PHX_REF_LOCK, toEl.getAttribute(PHX_REF_LOCK));
       fromEl.setAttribute(PHX_REF_SRC, toEl.getAttribute(PHX_REF_SRC));
+      if (toEl.hasAttribute(PHX_REF_LOADING)) {
+        fromEl.setAttribute(
+          PHX_REF_LOADING,
+          toEl.getAttribute(PHX_REF_LOADING)
+        );
+      }
     }
     return true;
   }
@@ -4970,6 +4976,7 @@ var View = class _View {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
+      dom_default.deletePrivate(el, PHX_REF_LOCK);
     });
   }
   onJoinComplete({ live_patch }, html, streams, events) {
