@@ -210,6 +210,55 @@ describe("View + DOM", function () {
     expect(view.el.innerHTML).not.toContain("new");
   });
 
+  // Each diff uses statics from a diff the client missed: the server sent
+  // `s` for that node once and believes the client has them.
+  test.each([
+    ["the root", { s: ["<div>", "</div>"], 0: "plain" }, { 0: { 0: "b" } }],
+    [
+      "a component",
+      {
+        s: ["<div>", "</div>"],
+        0: 1,
+        c: { 1: { s: ["<p>", "</p>"], 0: "plain", r: 1 } },
+      },
+      { c: { 1: { 0: { 0: "b" } } } },
+    ],
+    [
+      "a comprehension entry",
+      {
+        s: ["<ul>", "</ul>"],
+        0: { s: ["<li>", "</li>"], k: { 0: { 0: "a" }, kc: 1 } },
+      },
+      { 0: { k: { 0: { 0: { 0: "b" } }, kc: 1 } } },
+    ],
+  ])(
+    "reloads when a diff to %s refers to statics it never received",
+    (_where, rendered, diff) => {
+      liveSocket = new LiveSocket("/live", Socket);
+      const view = simulateJoinedView(liveViewDOM(), liveSocket);
+      view.update(rendered, []);
+      const reload = jest
+        .spyOn(liveSocket, "reloadWithJitter")
+        .mockImplementation(() => {});
+      const consoleError = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const { diagnostics, stop } = captureDiagnostics();
+
+      expect(() => view.update(diff, [])).not.toThrow();
+      stop();
+      consoleError.mockRestore();
+
+      expect(reload).toHaveBeenCalledWith(view);
+      expect(diagnostics).toEqual([
+        expect.objectContaining({
+          code: "render.out-of-step",
+          viewId: view.id,
+        }),
+      ]);
+    },
+  );
+
   test("applyDiff with empty title uses default if present", async () => {
     appendTitle({}, "Foo");
 

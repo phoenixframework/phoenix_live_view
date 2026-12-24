@@ -67,7 +67,7 @@ import ElementRef from "./element_ref";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
-import Rendered from "./rendered";
+import Rendered, { OutOfStepError } from "./rendered";
 import { ViewHook } from "./view_hook";
 import JS from "./js";
 
@@ -990,6 +990,21 @@ export default class View {
       return false;
     }
 
+    try {
+      this.patchWithDiff(diff, events);
+    } catch (error) {
+      if (!(error instanceof OutOfStepError)) {
+        throw error;
+      }
+      this.logError("render.out-of-step", `${error.message}; reloading`, {
+        error: error.cause,
+      });
+      this.liveSocket.reloadWithJitter(this);
+    }
+    return true;
+  }
+
+  private patchWithDiff(diff, events) {
     this.rendered!.mergeDiff(diff);
     let phxChildrenAdded = false;
 
@@ -1032,8 +1047,6 @@ export default class View {
     if (phxChildrenAdded) {
       this.joinNewChildren();
     }
-
-    return true;
   }
 
   renderContainer(diff, kind) {
