@@ -3288,6 +3288,7 @@ describe("View + Component", function () {
     test("replaces any previous applied component", () => {
       const liveSocket = new LiveSocket("/live", Socket);
       const el = rootContainer("");
+      const view = simulateJoinedView(el, liveSocket);
 
       const fromEl = tag(
         "span",
@@ -3299,7 +3300,6 @@ describe("View + Component", function () {
       DOM.putPrivate(fromEl, "data-phx-ref-lock", toEl);
 
       el.appendChild(fromEl);
-      const view = simulateJoinedView(el, liveSocket);
 
       view.undoRefs(1, "");
       expect(el.innerHTML).toBe('<span class="new">world</span>');

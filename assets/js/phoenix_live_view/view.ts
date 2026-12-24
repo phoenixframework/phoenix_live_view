@@ -528,6 +528,7 @@ export default class View {
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
+      DOM.deletePrivate(el, PHX_REF_LOCK);
     });
   }
 
