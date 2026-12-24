@@ -209,6 +209,53 @@ describe("InfiniteScroll", () => {
     document.body.innerHTML = "";
   });
 
+  test.each([
+    { edge: "top", from: 2, to: 1 },
+    { edge: "bottom", from: 1, to: 2 },
+  ])("uses the rendered item at the $edge edge", ({ edge, from, to }) => {
+    document.body.innerHTML = `
+      <div id="scroller" style="overflow-y: scroll">
+        <div id="stream" phx-viewport-${edge}="load-more">
+          <div style="display: none"></div>
+          <div id="item"></div>
+          <div style="display: none"></div>
+        </div>
+      </div>
+    `;
+    const scrollContainer = document.querySelector<HTMLElement>("#scroller")!;
+    const hookEl = document.querySelector<HTMLElement>("#stream")!;
+    const item = document.querySelector<HTMLElement>("#item")!;
+    const rect = new DOMRect(0, 100, 100, 100);
+    jest.spyOn(scrollContainer, "getBoundingClientRect").mockReturnValue(rect);
+    jest
+      .spyOn(hookEl, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, -10));
+    jest.spyOn(item, "getBoundingClientRect").mockReturnValue(rect);
+    scrollContainer.scrollTop = from;
+
+    const push = jest.fn();
+    const ctx = {
+      el: hookEl,
+      liveSocket: {
+        binding: (name: string) => `phx-${name}`,
+        js: () => ({ push }),
+      },
+      findOverrunTarget: Hooks.InfiniteScroll.findOverrunTarget,
+      throttle: Hooks.InfiniteScroll.throttle,
+    };
+
+    Hooks.InfiniteScroll.mounted!.call(ctx as any);
+    scrollContainer.scrollTop = to;
+    scrollContainer.dispatchEvent(new Event("scroll"));
+    Hooks.InfiniteScroll.destroyed!.call(ctx as any);
+
+    expect(push).toHaveBeenCalledWith(
+      hookEl,
+      "load-more",
+      expect.objectContaining({ value: { id: "item" } }),
+    );
+  });
+
   describe("updated", () => {
     // https://github.com/phoenixframework/phoenix_live_view/issues/4169
     test("does not throw when scrollContainer is null (window scrolls)", () => {
@@ -263,7 +310,11 @@ describe("InfiniteScroll", () => {
     scrollContainer.style.overflowY = "scroll";
     const hookEl = document.createElement("div");
     hookEl.setAttribute("phx-viewport-bottom", "load-more");
-    hookEl.appendChild(document.createElement("div"));
+    const item = document.createElement("div");
+    jest
+      .spyOn(item, "getBoundingClientRect")
+      .mockReturnValue(new DOMRect(0, 0, 10));
+    hookEl.appendChild(item);
     scrollContainer.appendChild(hookEl);
     document.body.appendChild(scrollContainer);
     Object.defineProperty(scrollContainer, "scrollTop", {
@@ -286,6 +337,7 @@ describe("InfiniteScroll", () => {
     Hooks.InfiniteScroll.mounted!.call(ctx as any);
     scrollContainer.scrollTop = 1;
     (ctx as any).onScroll(new Event("scroll"));
+    expect(jest.getTimerCount()).toBe(1);
     Hooks.InfiniteScroll.destroyed!.call(ctx as any);
 
     jest.runAllTimers();
