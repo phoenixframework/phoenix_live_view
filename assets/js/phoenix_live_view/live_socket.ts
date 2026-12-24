@@ -1085,6 +1085,11 @@ export default class LiveSocket {
     this.owner(childEl, (view) => callback(view, childEl));
   }
 
+  /** @internal Applies the copies of elements that are not locked any more. */
+  applyCopies() {
+    Object.values(this.roots).forEach((root) => root.applyCopies());
+  }
+
   /** @internal */
   getViewByEl(el) {
     const rootId = el.getAttribute(PHX_ROOT_ID);

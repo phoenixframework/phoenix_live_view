@@ -21,6 +21,7 @@ import {
   PHX_PARENT_ID,
   PHX_PROGRESS,
   PHX_READONLY,
+  PHX_PENDING_REFS,
   PHX_REF_LOADING,
   PHX_REF_SRC,
   PHX_REF_LOCK,
@@ -64,6 +65,7 @@ import {
 import Browser from "./browser";
 import DOM, { FormInputLike, QueryableNode } from "./dom";
 import ElementRef from "./element_ref";
+import LockCopies, { isCopy } from "./lock_copies";
 import DOMPatch from "./dom_patch";
 import LiveUploader from "./live_uploader";
 import type { BlockedSubmitReason } from "./live_uploader";
@@ -100,6 +102,9 @@ export default class View {
   isDead: boolean;
   root: View;
   portalElementIds: Set<string>;
+  readonly copies = new LockCopies(this);
+  // elements that wait for the reply to an event of this view
+  private refEls = new Set<Element>();
   // replies with a diff that was not applied yet
   private waitingReplies = 0;
   private channel: Channel;
@@ -269,6 +274,8 @@ export default class View {
     JS.dropFocus(this);
     this.destroyAllChildren();
     this.destroyPortalElements();
+    this.copies.clear();
+    this.releaseOtherViews();
     this.destroyed = true;
     this.activeUploaders.forEach((uploader) => uploader.cancel());
     this.activeUploaders.clear();
@@ -523,12 +530,33 @@ export default class View {
     });
   }
 
+  // Elements of other views can wait for a reply of this view, which never arrives.
+  private releaseOtherViews() {
+    // they stay disabled if the page is left
+    if (this.liveSocket.unloaded) return;
+    const els = this.findRefEls().filter((el) => !this.ownsElement(el));
+    this.refEls.clear();
+    if (els.length === 0) return;
+    els.forEach((el) => ElementRef.clear(el));
+    // a patch of the other view can be running
+    queueMicrotask(() => this.liveSocket.applyCopies());
+  }
+
   dropPendingRefs() {
-    DOM.all(document, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (el) => {
+    this.findRefEls().forEach((el) => {
+      // the join doesn't restore elements of other views
+      if (this.refEls.has(el) && !this.ownsElement(el)) {
+        return ElementRef.clear(el);
+      }
+      DOM.deletePrivate(el, PHX_PENDING_REFS);
       el.removeAttribute(PHX_REF_LOADING);
       el.removeAttribute(PHX_REF_SRC);
       el.removeAttribute(PHX_REF_LOCK);
     });
+    this.refEls.clear();
+    this.copies.clear();
+    // elements of other views can be unlocked now
+    this.liveSocket.applyCopies();
   }
 
   onJoinComplete({ live_patch }, html, streams, events) {
@@ -639,6 +667,7 @@ export default class View {
       }
     }
     this.attachTrueDocEl();
+    this.copies.prepare();
     const patch = new DOMPatch(this, this.el, html, streams, null);
     patch.markPrunableContentForRemoval();
     this.performPatch(patch, false, true);
@@ -696,7 +725,11 @@ export default class View {
     const updatedHookIds = new Set();
     const newHookIds = new Set();
 
-    this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
+    // user code doesn't see patches of a copy
+    const isInCopy = isCopy(patch.targetContainer);
+    if (!isInCopy) {
+      this.liveSocket.triggerDOM("onPatchStart", [patch.targetContainer]);
+    }
 
     patch.afterAdded((el) => {
       this.liveSocket.triggerDOM("onNodeAdded", [el]);
@@ -771,8 +804,15 @@ export default class View {
     );
     patch.perform(isJoinPatch);
     this.afterElementsRemoved(removedEls, pruneCids);
+    // The page still shows the outdated content, but the server already removed it.
+    const removedFromPortals = this.copies.takeRemovedCIDs();
+    if (pruneCids && removedFromPortals.length > 0) {
+      this.maybePushComponentsDestroyed(removedFromPortals);
+    }
 
-    this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
+    if (!isInCopy) {
+      this.liveSocket.triggerDOM("onPatchEnd", [patch.targetContainer]);
+    }
     return phxChildrenAdded;
   }
 
@@ -990,6 +1030,7 @@ export default class View {
       return false;
     }
 
+    this.copies.prepare();
     this.rendered!.mergeDiff(diff);
     let phxChildrenAdded = false;
 
@@ -999,8 +1040,7 @@ export default class View {
     if (this.rendered!.isComponentOnlyDiff(diff)) {
       this.liveSocket.time("component patch complete", () => {
         const hiddenCids: number[] = [];
-        const parentCids = DOM.findExistingParentCIDs(
-          this.id,
+        const parentCids = this.copies.findParentCIDs(
           this.rendered!.componentCIDs(diff),
           (cid) => hiddenCids.push(cid),
         );
@@ -1016,8 +1056,8 @@ export default class View {
         });
         // The page never got the content of components that are still hidden, so
         // we must not skip them when the server adds them.
-        hiddenCids
-          .filter((cid) => !this.findComponentOrClone(cid))
+        this.copies
+          .missingCIDs(hiddenCids)
           .forEach((cid) => this.rendered!.resetRender(cid));
       });
     } else if (!isEmpty(diff)) {
@@ -1556,13 +1596,16 @@ export default class View {
             this.waitingReplies++;
             this.liveSocket.requestDOMUpdate(() => {
               this.applyDiff("update", resp.diff, ({ diff, reply, events }) => {
-                if (ref !== null) {
-                  this.undoRefs(ref, payload.event);
-                }
-                // releasing locks can start a transition, e.g. phx-remove
+                // Release locks and apply copies first, then wait for any transition they
+                // started (e.g. phx-remove) before applying the reply diff and firing
+                // phx:undo-*. `requestNextDOMUpdate` keeps this ahead of queued updates.
+                const dispatchUndo =
+                  ref !== null && this.releaseRefs(ref, payload.event);
                 this.liveSocket.requestNextDOMUpdate(() => {
                   this.waitingReplies--;
                   this.update(diff, events);
+                  // listeners expect that the page is up to date
+                  if (dispatchUndo) dispatchUndo();
                   finish(reply);
                 });
               });
@@ -1619,49 +1662,112 @@ export default class View {
   }
 
   undoRefs(ref, phxEvent, onlyEls?) {
-    if (!this.isConnected()) {
-      return;
-    } // exit if external form triggered
-    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
-
-    if (onlyEls) {
-      onlyEls = new Set(onlyEls);
-      DOM.all(document, selector, (parent) => {
-        if (onlyEls && !onlyEls.has(parent)) {
-          return;
-        }
-        // undo any child refs within parent first
-        DOM.all(parent, selector, (child) =>
-          this.undoElRef(child, ref, phxEvent),
-        );
-        this.undoElRef(parent, ref, phxEvent);
-      });
-    } else {
-      DOM.all(document, selector, (el) => this.undoElRef(el, ref, phxEvent));
-    }
+    this.releaseRefs(ref, phxEvent, onlyEls)();
   }
 
-  undoElRef(el, ref, phxEvent) {
-    const elRef = new ElementRef(el);
+  // Undoes the locks and loading states and applies the copies of elements that are not
+  // locked any more. Returns a function that dispatches the events for it.
+  private releaseRefs(ref, phxEvent, onlyEls?): () => void {
+    if (!this.isConnected()) {
+      return () => {};
+    } // exit if external form triggered
+    let els = this.findRefEls();
+    if (onlyEls) {
+      const parents = new Set<Element>(onlyEls);
+      // undo any child refs within parent first
+      els = els
+        .filter((parent) => parents.has(parent))
+        .flatMap((parent) => [
+          ...els.filter((el) => el !== parent && parent.contains(el)),
+          parent,
+        ]);
+    }
+    const events = els.flatMap((el) =>
+      new ElementRef(el)
+        .undo(ref, phxEvent)
+        .map((event) => [el, event] as const),
+    );
+    els.forEach((el) => {
+      if (!el.hasAttribute(PHX_REF_SRC)) this.refEls.delete(el);
+    });
+    this.liveSocket.applyCopies();
+    return () => events.forEach(([el, event]) => el.dispatchEvent(event));
+  }
 
-    elRef.maybeUndo(ref, phxEvent, (clonedTree) => {
-      // we need to perform a full patch on unlocked elements
-      // to perform all the necessary logic (like calling updated for hooks, etc.)
-      const patch = new DOMPatch(this, el, clonedTree, new Set(), null, {
-        undoRef: ref,
-      });
-      const phxChildrenAdded = this.performPatch(patch, true);
-      DOM.all(el, `[${PHX_REF_SRC}="${this.refSrc()}"]`, (child) =>
-        this.undoElRef(child, ref, phxEvent),
-      );
-      if (phxChildrenAdded) {
-        this.joinNewChildren();
+  // Elements can also be in a copy, or not on the page any more.
+  private findRefEls(): Element[] {
+    const selector = `[${PHX_REF_SRC}="${this.refSrc()}"]`;
+    const els = new Set<Element>(DOM.all(document, selector));
+    this.refEls.forEach((el) => {
+      if (el.matches(selector)) els.add(el);
+      else this.refEls.delete(el);
+    });
+    return Array.from(els);
+  }
+
+  /** Applies the copies of all elements that are not locked any more. */
+  applyCopies() {
+    const { copies } = this;
+    // Reset the outdated-element index once for the whole batch of copies.
+    copies.startPatch();
+    // Apply copies of locked elements that moved into another copy first, so the outer
+    // copy already contains their latest state before it is applied to the page.
+    const entries = [...copies.copies];
+    const inner = entries.filter(([el]) => isCopy(el));
+    const outer = entries.filter(([el]) => !isCopy(el));
+    [...inner, ...outer].forEach(([el, copy]) => {
+      // Skip if still locked, or already merged/removed by an earlier iteration.
+      if (DOM.isLocked(el) || !copies.copies.has(el)) return;
+      // Drop copies of elements that left the page (e.g. removed by user code).
+      if (!isCopy(el) && !el.isConnected) return copies.copies.delete(el);
+      const outermost = copies.outermostLock(el);
+      if (isCopy(el)) {
+        // Unlocked while sitting inside another copy: splice its latest copy in place.
+        copies.copies.delete(el);
+        el.replaceWith(copy);
+        copies.touch(copy);
+      } else if (outermost) {
+        // An ancestor was locked after this element and has no copy yet; creating it
+        // merges this copy into the outer copy until the ancestor unlocks.
+        copies.create(outermost);
+      } else {
+        copies.copies.delete(el);
+        // Skip DOMPatch if no diff actually touched anything inside this copy.
+        if (!copies.isTouched(copy) && !copies.isAroundTouched(copy)) return;
+        const patch = new DOMPatch(this, el, copy, new Set(), null, {
+          fromCopy: true,
+        });
+        if (this.performPatch(patch, true)) this.joinNewChildren();
       }
     });
+    // Drop any leftover waiting/outdated portal state once no copies remain.
+    if (copies.copies.size === 0) copies.clear();
+    this.eachChild((child) => child.applyCopies());
   }
 
   refSrc() {
     return this.el.id;
+  }
+
+  private setRef(
+    el: Element,
+    ref: number,
+    { lock, loading }: { lock: boolean; loading: boolean },
+  ) {
+    // An element can only wait for one view. On takeover, re-stamp any existing lock or
+    // loading attr with this view's ref so ElementRef records the old ref in
+    // PHX_PENDING_REFS and dispatches its undo events together with this view's.
+    const isTakenOver =
+      el.hasAttribute(PHX_REF_SRC) &&
+      el.getAttribute(PHX_REF_SRC) !== this.refSrc();
+    el.setAttribute(PHX_REF_SRC, this.refSrc());
+    this.refEls.add(el);
+    if (loading || (isTakenOver && el.hasAttribute(PHX_REF_LOADING))) {
+      ElementRef.setRef(el, "loading", ref);
+    }
+    if (lock || (isTakenOver && DOM.isLocked(el))) {
+      ElementRef.setRef(el, "lock", ref);
+    }
   }
 
   putRef(
@@ -1673,9 +1779,16 @@ export default class View {
     const newRef = this.ref++;
     const disableWith = this.binding(PHX_DISABLE_WITH);
     if (opts.loading) {
-      const loadingEls = DOM.all(document, opts.loading).map((el) => {
-        return { el, lock: true, loading: true };
-      });
+      const loadingEls = DOM.all(document, opts.loading)
+        // an element can only wait for one view, see PHX_REF_SRC
+        .filter(
+          (el) =>
+            !el.hasAttribute(PHX_REF_SRC) ||
+            el.getAttribute(PHX_REF_SRC) === this.refSrc(),
+        )
+        .map((el) => {
+          return { el, lock: this.ownsElement(el), loading: true };
+        });
       elements = elements.concat(loadingEls);
     }
 
@@ -1683,13 +1796,7 @@ export default class View {
       if (!lock && !loading) {
         throw new Error("putRef requires lock or loading");
       }
-      el.setAttribute(PHX_REF_SRC, this.refSrc());
-      if (loading) {
-        el.setAttribute(PHX_REF_LOADING, newRef.toString());
-      }
-      if (lock) {
-        el.setAttribute(PHX_REF_LOCK, newRef.toString());
-      }
+      this.setRef(el, newRef, { lock, loading });
 
       if (
         !loading ||
@@ -1698,19 +1805,22 @@ export default class View {
         continue;
       }
 
-      const lockCompletePromise = new Promise((resolve) => {
-        el.addEventListener(`phx:undo-lock:${newRef}`, () => resolve(detail), {
-          once: true,
+      // the events bubble, and elements in this one can have the same ref
+      const undone = (kind: string, el: Element) =>
+        new Promise((resolve) => {
+          const name = `phx:undo-${kind}:${newRef}`;
+          const onUndo = (e: Event) => {
+            if (e.target !== el) return;
+            el.removeEventListener(name, onUndo);
+            resolve(detail);
+          };
+          el.addEventListener(name, onUndo);
         });
-      });
-
-      const loadingCompletePromise = new Promise((resolve) => {
-        el.addEventListener(
-          `phx:undo-loading:${newRef}`,
-          () => resolve(detail),
-          { once: true },
-        );
-      });
+      const loadingCompletePromise = undone("loading", el);
+      // there is no undo-lock event if the element is not locked
+      const lockCompletePromise = lock
+        ? undone("lock", el)
+        : loadingCompletePromise;
 
       el.classList.add(`phx-${eventType}-loading`);
       const disableText = el.getAttribute(disableWith);
@@ -1747,18 +1857,9 @@ export default class View {
         lockComplete: lockCompletePromise,
         loadingComplete: loadingCompletePromise,
         lock: (lockEl) => {
-          return new Promise((resolve) => {
-            if (this.isAcked(newRef)) {
-              return resolve(detail);
-            }
-            lockEl.setAttribute(PHX_REF_LOCK, newRef);
-            lockEl.setAttribute(PHX_REF_SRC, this.refSrc());
-            lockEl.addEventListener(
-              `phx:undo-lock:${newRef}`,
-              () => resolve(detail),
-              { once: true },
-            );
-          });
+          if (this.isAcked(newRef)) return Promise.resolve(detail);
+          this.setRef(lockEl, newRef, { lock: true, loading: false });
+          return undone("lock", lockEl);
         },
       };
       if (opts.payload) {
@@ -2820,25 +2921,8 @@ export default class View {
       }, Object.create(null));
   }
 
-  // Whether the component is on the page or in the clone that collects the
-  // updates for a locked element. Clones can be nested.
-  private findComponentOrClone(
-    cid: number,
-    root: Document | Element = document,
-  ): boolean {
-    if (DOM.findComponent(this.id, cid, root)) return true;
-    return DOM.all(root, `[${PHX_REF_LOCK}]`).some((lock) => {
-      const clone = DOM.private(lock, PHX_REF_LOCK);
-      // This view doesn't patch the clones of a parent LiveView (#4444).
-      const owned = root !== document || this.ownsElement(lock);
-      return clone && owned && this.findComponentOrClone(cid, clone);
-    });
-  }
-
   maybePushComponentsDestroyed(destroyedCIDs) {
-    let willDestroyCIDs = destroyedCIDs.filter((cid) => {
-      return DOM.findComponent(this.id, cid) === null;
-    });
+    let willDestroyCIDs = this.copies.missingCIDs(destroyedCIDs);
 
     const onError = (result, cids) => {
       if (!this.isDestroyed()) {
@@ -2882,11 +2966,8 @@ export default class View {
             // may not have arrived yet. The DOM cannot tell us if the component
             // is gone, so we skip the cid and let the later message decide (#4543).
             //
-            // A component can also be in the clone of a locked element, which
-            // replaces the element when the lock is released (#4546).
-            let completelyDestroyCIDs = takeLatest().filter((cid) => {
-              return !this.findComponentOrClone(cid);
-            });
+            // A component can also be in the copy of a locked element (#4546).
+            let completelyDestroyCIDs = this.copies.missingCIDs(takeLatest());
 
             if (completelyDestroyCIDs.length > 0) {
               this.pushWithReply(null, "cids_destroyed", {

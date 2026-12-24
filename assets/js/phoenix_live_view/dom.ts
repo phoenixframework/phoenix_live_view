@@ -550,7 +550,7 @@ const DOM = {
   },
 
   isPortalTemplate(el): el is HTMLTemplateElement {
-    return el.tagName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
+    return el.nodeName === "TEMPLATE" && el.hasAttribute(PHX_PORTAL);
   },
 
   closestViewEl(el) {
