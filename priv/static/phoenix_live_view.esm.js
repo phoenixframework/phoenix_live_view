@@ -4449,7 +4449,7 @@ var Rendered = class {
         const targetVal = target[key];
         if (isObject(val) && val[STATIC] === void 0 && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, val, pruneMagicId);
-        } else if (val === void 0 && isObject(targetVal)) {
+        } else if (pruneMagicId && val === void 0 && isObject(targetVal)) {
           merged[key] = this.cloneMerge(targetVal, {}, pruneMagicId);
         }
       }
