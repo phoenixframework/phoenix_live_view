@@ -8971,6 +8971,7 @@ var LiveSocket = class {
       detail: { patch: true, href, pop: false, direction: "forward" }
     });
     this.registerNewLocation(window.location);
+    this.requestNextDOMUpdate(() => this.main.applyPendingUpdates());
   }
   /** @internal */
   historyRedirect(e, href, linkState, flash, targetEl) {
