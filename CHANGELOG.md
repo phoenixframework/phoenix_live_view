@@ -13,6 +13,7 @@
 - `lockComplete` and `loadingComplete` of `phx:push` events no longer resolve when only an element inside is released.
 - Restore forms that wait for a reply of another LiveView when that LiveView joins again.
 - Handle replies in their order if one of them waits for a transition.
+- Apply updates in their order if the server sends a `push_patch` while a link with `patch` waits for its reply. Previously, older updates could replace newer ones or raise an error.
 - Fix LiveComponents and rows that are empty or lost when they move to another stream in the same update.
 - Keep elements that are added again while a `phx-remove` transition runs. Previously, they were removed when the transition ended.
 - Remove the content of a portal if `phx-remove` removes an element that contains its source. Previously, it stayed until the next update.
