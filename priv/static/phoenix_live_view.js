@@ -7211,6 +7211,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
     requestDOMUpdate(callback) {
       this.transitions.after(callback);
     }
+    /** @internal Like requestDOMUpdate, but runs before updates that already wait. */
+    requestNextDOMUpdate(callback) {
+      this.transitions.next(callback);
+    }
     /** @internal */
     asyncTransition(promise) {
       this.transitions.addAsyncTransition(promise);
@@ -8034,6 +8038,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         detail: { patch: true, href, pop: false, direction: "forward" }
       });
       this.registerNewLocation(window.location);
+      this.requestNextDOMUpdate(() => this.main.applyPendingUpdates());
     }
     /** @internal */
     historyRedirect(e, href, linkState, flash, targetEl) {
@@ -8262,6 +8267,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
   };
   var TransitionSet = class {
     constructor() {
+      this.nextOps = [];
       this.transitions = /* @__PURE__ */ new Set();
       this.promises = /* @__PURE__ */ new Set();
       this.pendingOps = [];
@@ -8279,6 +8285,14 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         callback();
       } else {
         this.pushPendingOp(callback);
+      }
+    }
+    /** Like after, but runs before the other callbacks. */
+    next(callback) {
+      if (this.size() === 0) {
+        callback();
+      } else {
+        this.nextOps.push(callback);
       }
     }
     addTransition(time, onStart, onDone) {
@@ -8307,7 +8321,7 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
       if (this.size() > 0) {
         return;
       }
-      const op = this.pendingOps.shift();
+      const op = this.nextOps.shift() || this.pendingOps.shift();
       if (op) {
         op();
         this.flushPendingOps();
