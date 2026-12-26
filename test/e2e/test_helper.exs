@@ -259,6 +259,7 @@ defmodule Phoenix.LiveViewTest.E2E.Router do
       live "/4444", Issue4444Live
       live "/4465", Issue4465Live
       live "/4504", Issue4504Live
+      live "/4560", Issue4560Live
     end
   end
 
