@@ -1767,6 +1767,9 @@ export default class LiveSocket {
       detail: { patch: true, href, pop: false, direction: "forward" },
     });
     this.registerNewLocation(window.location);
+    // This can end the pending state of a link that still waits for its reply.
+    // Diffs that were buffered for it must be applied before later ones.
+    this.requestNextDOMUpdate(() => this.main!.applyPendingUpdates());
   }
 
   /** @internal */
