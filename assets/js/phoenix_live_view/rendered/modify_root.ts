@@ -37,7 +37,7 @@ export const modifyRoot = (
     id: string | undefined,
     newHTML: string;
 
-  const lookahead = html.match(/^(\s*(?:<!--.*?-->\s*)*)<([^\s\/>]+)/);
+  const lookahead = html.match(/^(\s*(?:<!--.*?-->\s*)*)<([^\s\/>]+)/s);
   if (lookahead === null) {
     throw new Error(`malformed html ${html}`);
   }
@@ -53,8 +53,11 @@ export const modifyRoot = (
       break;
     }
     if (html.charAt(i) === "=") {
-      const isId = html.slice(i - 3, i) === " id";
+      const isId = /(?:^|\s)id\s*$/i.test(html.slice(tagNameEndsAt, i));
       i++;
+      while (i < html.length && /\s/.test(html.charAt(i))) {
+        i++;
+      }
       const char = html.charAt(i);
       if (quoteChars.has(char)) {
         const attrStartsAt = i;
@@ -68,6 +71,15 @@ export const modifyRoot = (
           id = html.slice(attrStartsAt + 1, i);
           break;
         }
+      } else if (isId) {
+        const attrStartsAt = i;
+        for (i; i < html.length; i++) {
+          if (/[\s>]/.test(html.charAt(i))) {
+            break;
+          }
+        }
+        id = html.slice(attrStartsAt, i);
+        break;
       }
     }
   }
@@ -101,7 +113,7 @@ export const modifyRoot = (
   if (clearInnerHTML) {
     // Keep the id if any
     const idAttrStr = id ? ` id="${id}"` : "";
-    if (VOID_TAGS.has(tag)) {
+    if (VOID_TAGS.has(tag.toLowerCase())) {
       newHTML = `<${tag}${idAttrStr}${attrsStr === "" ? "" : " "}${attrsStr}/>`;
     } else {
       newHTML = `<${tag}${idAttrStr}${attrsStr === "" ? "" : " "}${attrsStr}></${tag}>`;

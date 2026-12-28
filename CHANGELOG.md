@@ -8,6 +8,7 @@
 
 ### Bug fixes
 
+- Fix root element rewriting when a multiline HTML comment precedes the root, and keep the root `id` when it is written with varied whitespace.
 - Start nested LiveViews again if an element with several of them was removed and added again.
 - Recover forms if `phx-target` matches the root of the LiveView or nothing. Previously, the LiveView did not finish joining.
 - `lockComplete` and `loadingComplete` of `phx:push` events no longer resolve when only an element inside is released.

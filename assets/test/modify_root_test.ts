@@ -149,4 +149,30 @@ ${"\t"}class="px-5"><div id="menu">MENU</div></div>`);
       '<div data-phx-id="c3-phx-F6AZf4FwSR4R50pB" data-phx-component="3" data-phx-skip></div>',
     );
   });
+
+  test("multiline comment before the root", () => {
+    const html = '<!-- line1\nline2 --><div id="root">hi</div>';
+
+    expect(modifyRoot(html, { "data-phx-id": "x" })).toEqual([
+      '<div data-phx-id="x" id="root">hi</div>',
+      "<!-- line1\nline2 -->",
+      "",
+    ]);
+    expect(modifyRoot(html, { "data-phx-skip": true }, true)[0]).toEqual(
+      '<div id="root" data-phx-skip></div>',
+    );
+  });
+
+  test("keeps id written with varied whitespace when clearing", () => {
+    for (const html of [
+      '<div\tid="root">hi</div>',
+      '<div\nid="root">hi</div>',
+      '<div id = "root">hi</div>',
+      "<div id=root>hi</div>",
+    ]) {
+      expect(modifyRoot(html, { "data-phx-skip": true }, true)[0]).toEqual(
+        '<div id="root" data-phx-skip></div>',
+      );
+    }
+  });
 });
