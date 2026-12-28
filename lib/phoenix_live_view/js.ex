@@ -224,7 +224,10 @@ defmodule Phoenix.LiveView.JS do
 
   defstruct ops: []
 
-  @opaque internal :: list()
+  @typedoc "Internal representation. Do not rely on its structure directly."
+  # Not @opaque, because Dialyzer on Erlang/OTP 28+ then reports many functions
+  # with a spec that returns `t`, such as a wrapper of `show/1`
+  @type internal :: list()
   @type t :: %__MODULE__{ops: internal}
 
   @default_transition_time 200
