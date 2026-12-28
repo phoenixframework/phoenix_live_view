@@ -1490,12 +1490,20 @@ var top = (scrollContainer) => {
     return 0;
   }
 };
-var isAtViewportTop = (el, scrollContainer) => {
-  const rect = el.getBoundingClientRect();
+var findRenderedChild = (child, sibling) => {
+  while (child) {
+    const rect = child.getBoundingClientRect();
+    if (rect.width || rect.height || child.getClientRects().length) {
+      return { child, rect };
+    }
+    child = child[sibling];
+  }
+  return null;
+};
+var isAtViewportTop = (rect, scrollContainer) => {
   return Math.ceil(rect.top) >= top(scrollContainer) && Math.floor(rect.top) <= bottom(scrollContainer);
 };
-var isAtViewportBottom = (el, scrollContainer) => {
-  const rect = el.getBoundingClientRect();
+var isAtViewportBottom = (rect, scrollContainer) => {
   return Math.ceil(rect.bottom) >= top(scrollContainer) && Math.floor(rect.bottom) <= bottom(scrollContainer);
 };
 var isWithinViewport = (el, scrollContainer) => {
@@ -1569,20 +1577,23 @@ var InfiniteScroll = {
       const bottomEvent = this.el.getAttribute(
         this.liveSocket.binding("viewport-bottom")
       );
-      const lastChild = this.el.lastElementChild;
-      const firstChild = this.el.firstElementChild;
       const isScrollingUp = scrollNow < scrollBefore;
       const isScrollingDown = scrollNow > scrollBefore;
-      if (isScrollingUp && topEvent && !topOverran && rect.top >= 0) {
+      const first = isScrollingUp && topEvent ? findRenderedChild(this.el.firstElementChild, "nextElementSibling") : null;
+      const last = isScrollingDown && bottomEvent ? findRenderedChild(
+        this.el.lastElementChild,
+        "previousElementSibling"
+      ) : null;
+      if (first && !topOverran && rect.top >= 0) {
         topOverran = true;
-        onTopOverrun(topEvent, firstChild);
+        onTopOverrun(topEvent, first.child);
       } else if (isScrollingDown && topOverran && rect.top <= 0) {
         topOverran = false;
       }
-      if (topEvent && isScrollingUp && firstChild && isAtViewportTop(firstChild, this.scrollContainer)) {
-        onFirstChildAtTop(topEvent, firstChild);
-      } else if (bottomEvent && isScrollingDown && lastChild && isAtViewportBottom(lastChild, this.scrollContainer)) {
-        onLastChildAtBottom(bottomEvent, lastChild);
+      if (first && isAtViewportTop(first.rect, this.scrollContainer)) {
+        onFirstChildAtTop(topEvent, first.child);
+      } else if (last && isAtViewportBottom(last.rect, this.scrollContainer)) {
+        onLastChildAtBottom(bottomEvent, last.child);
       }
       scrollBefore = scrollNow;
     };
