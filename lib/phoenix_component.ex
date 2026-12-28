@@ -993,6 +993,11 @@ defmodule Phoenix.Component do
 
   * When rendering a LiveView inside a regular (non-live) controller/view.
 
+  LiveViews rendered with `live_render/3` do not inherit `:on_mount` hooks, `:layout`, or `:session`
+  from a surrounding `Phoenix.LiveView.Router.live_session/3`. That includes calls with `@conn`
+  inside a root layout. Declare any required `Phoenix.LiveView.on_mount/1` hooks on the LiveView
+  module itself.
+
   Most other cases for shared functionality, including state management and user interactions, can be
   [achieved with function components or LiveComponents](welcome.md#compartmentalize-state-markup-and-events-in-liveview)
 
