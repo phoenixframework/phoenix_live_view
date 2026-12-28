@@ -13,7 +13,7 @@ defmodule Phoenix.LiveView.ColocatedAssets do
     defstruct [:filename, :data, :callback, :component]
   end
 
-  @callback build_manifests(colocated :: list(t())) :: list({binary(), binary()})
+  @callback build_manifests(colocated :: list(t())) :: list({binary(), iodata()})
 
   @doc """
   Extracts content into the colocated directory.
@@ -48,79 +48,133 @@ defmodule Phoenix.LiveView.ColocatedAssets do
   def compile do
     # this step runs after all modules have been compiled
     # so we can write the final manifests and remove outdated files
-    clear_manifests!()
-    callback_colocated_map = clear_outdated_and_get_files!()
-    File.mkdir_p!(target_dir())
+    target_dir = target_dir()
+    {callback_colocated_map, outdated_assets} = collect_files_and_outdated(target_dir)
+    File.mkdir_p!(target_dir)
 
     warn_for_outdated_config!()
 
-    Enum.each(configured_callbacks(), fn callback_module ->
-      true = Code.ensure_loaded?(callback_module)
+    manifests =
+      Enum.flat_map(configured_callbacks(), fn callback_module ->
+        true = Code.ensure_loaded?(callback_module)
 
-      files =
-        case callback_colocated_map do
-          %{^callback_module => files} ->
-            files
+        files =
+          case callback_colocated_map do
+            %{^callback_module => files} ->
+              files
 
-          _ ->
-            []
-        end
+            _ ->
+              []
+          end
 
-      for {name, content} <- callback_module.build_manifests(files) do
-        File.write!(Path.join(target_dir(), name), content)
+        callback_module.build_manifests(files)
+      end)
+
+    # A bundler watching the manifests (esbuild --watch, for example) may read
+    # them at any moment, so a manifest is never removed before it is written:
+    # it is only written when its content changed, and then replaced in one
+    # step. Outdated manifests and component files are removed afterwards so
+    # an active manifest never references a deleted file.
+    written_manifests =
+      for {name, content} <- manifests do
+        path = Path.expand(name, target_dir)
+        write_manifest!(path, content)
+        path
       end
-    end)
+
+    clear_manifests!(target_dir, written_manifests)
+    clear_outdated_assets!(outdated_assets)
 
     maybe_link_node_modules!()
   end
 
-  defp clear_manifests! do
-    target_dir = target_dir()
+  defp write_manifest!(path, content) do
+    # build_manifests/1 may return iodata
+    content = IO.iodata_to_binary(content)
 
+    case File.read(path) do
+      {:ok, ^content} ->
+        :ok
+
+      _ ->
+        dir = Path.dirname(path)
+        name = Path.basename(path)
+        unique = System.unique_integer([:positive])
+        tmp_path = Path.join(dir, ".#{name}.#{System.pid()}.#{unique}.tmp")
+
+        try do
+          File.write!(tmp_path, content)
+          File.rename!(tmp_path, path)
+        rescue
+          exception ->
+            File.rm(tmp_path)
+            reraise exception, __STACKTRACE__
+        end
+    end
+  end
+
+  defp clear_manifests!(target_dir, keep) do
     manifests =
       Path.wildcard(Path.join(target_dir, "*"))
       |> Enum.filter(&File.regular?(&1))
+      |> Enum.reject(&(Path.expand(&1) in keep))
 
     for manifest <- manifests, do: File.rm!(manifest)
   end
 
-  defp clear_outdated_and_get_files! do
-    target_dir = target_dir()
-    modules = subdirectories(target_dir)
-
-    modules
-    |> Enum.flat_map(fn module_folder ->
-      module = Module.concat([Path.basename(module_folder)])
-      process_module(module_folder, module)
-    end)
-    |> Enum.group_by(fn {callback, _file} -> callback end, fn {_callback, file} -> file end)
+  defp clear_outdated_assets!(outdated_assets) do
+    for outdated <- outdated_assets do
+      case outdated do
+        {:file, path} -> File.rm!(path)
+        {:dir, path} -> File.rm_rf!(path)
+      end
+    end
   end
 
-  defp process_module(module_folder, module) do
+  defp collect_files_and_outdated(target_dir) do
+    {entries, outdated} =
+      target_dir
+      |> subdirectories()
+      |> Enum.map(fn module_folder ->
+        module = Module.concat([Path.basename(module_folder)])
+        process_module(target_dir, module_folder, module)
+      end)
+      |> Enum.unzip()
+
+    callback_colocated_map =
+      entries
+      |> List.flatten()
+      |> Enum.group_by(fn {callback, _file} -> callback end, fn {_callback, file} -> file end)
+
+    {callback_colocated_map, List.flatten(outdated)}
+  end
+
+  defp process_module(target_dir, module_folder, module) do
     with true <- Code.ensure_loaded?(module),
          data when data != %{} <- Phoenix.Component.MacroComponent.get_data(module),
          colocated when colocated != [] <- filter_colocated(data) do
       expected_files = Enum.map(colocated, fn %{filename: filename} -> filename end)
       files = File.ls!(module_folder)
 
-      outdated_files = files -- expected_files
+      outdated_files =
+        for file <- files -- expected_files do
+          {:file, Path.join(module_folder, file)}
+        end
 
-      for file <- outdated_files do
-        File.rm!(Path.join(module_folder, file))
-      end
+      entries =
+        Enum.map(colocated, fn %Entry{} = e ->
+          absolute_path = Path.join(module_folder, e.filename)
 
-      Enum.map(colocated, fn %Entry{} = e ->
-        absolute_path = Path.join(module_folder, e.filename)
+          {e.callback,
+           %__MODULE__{relative_path: Path.relative_to(absolute_path, target_dir), data: e.data}}
+        end)
 
-        {e.callback,
-         %__MODULE__{relative_path: Path.relative_to(absolute_path, target_dir()), data: e.data}}
-      end)
+      {entries, outdated_files}
     else
       _ ->
         # either the module does not exist any more or
         # does not have any colocated assets
-        File.rm_rf!(module_folder)
-        []
+        {[], [{:dir, module_folder}]}
     end
   end
 
