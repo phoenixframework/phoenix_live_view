@@ -6940,10 +6940,10 @@ removing illegal node: "${("outerHTML" in childNode && childNode.outerHTML || ch
         el.classList.add(`phx-${eventType}-loading`);
         const disableText = el.getAttribute(disableWith);
         if (disableText !== null) {
-          if (!el.getAttribute(PHX_DISABLE_WITH_RESTORE)) {
-            el.setAttribute(PHX_DISABLE_WITH_RESTORE, el.textContent || "");
-          }
           if (disableText !== "") {
+            if (!el.getAttribute(PHX_DISABLE_WITH_RESTORE)) {
+              el.setAttribute(PHX_DISABLE_WITH_RESTORE, el.textContent || "");
+            }
             el.textContent = disableText;
           }
           el.setAttribute(
