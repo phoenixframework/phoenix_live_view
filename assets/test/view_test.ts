@@ -386,6 +386,12 @@ describe("View + DOM", function () {
     const reloadWithJitter = jest
       .spyOn(liveSocket, "reloadWithJitter")
       .mockImplementation(() => {});
+    const ping = jest
+      .spyOn(liveSocket.getSocket(), "ping")
+      .mockImplementation((cb) => {
+        (cb as (rtt: number) => void)(10);
+        return true;
+      });
 
     const push = {
       receives: [] as [string, () => void][],
@@ -405,10 +411,90 @@ describe("View + DOM", function () {
 
     await expect(result).resolves.toMatchObject({ type: "error" });
     expect(events).toEqual(["phx:page-loading-start", "phx:page-loading-stop"]);
+    expect(ping).toHaveBeenCalledWith(expect.any(Function));
     expect(reloadWithJitter).toHaveBeenCalledWith(view, expect.any(Function));
 
     window.removeEventListener("phx:page-loading-start", pageLoadingListener);
     window.removeEventListener("phx:page-loading-stop", pageLoadingListener);
+  });
+
+  test("pushWithReply does not reload on timeout if ping does not reply", async function () {
+    liveSocket = new LiveSocket("/live", Socket);
+    const el = liveViewDOM();
+    const view = simulateJoinedView(el, liveSocket);
+    const reloadWithJitter = jest
+      .spyOn(liveSocket, "reloadWithJitter")
+      .mockImplementation(() => {});
+    const ping = jest
+      .spyOn(liveSocket.getSocket(), "ping")
+      .mockImplementation(() => true);
+
+    const push = {
+      receives: [] as [string, () => void][],
+      receive(status: string, callback: () => void) {
+        this.receives.push([status, callback]);
+        return this;
+      },
+    };
+    (view["channel"] as any).push = () => push;
+
+    const result = view.pushWithReply(null, "event", { event: "save" });
+    push.receives.find(([status]) => status === "timeout")![1]();
+
+    await expect(result).resolves.toMatchObject({
+      type: "error",
+      error: "push timeout",
+    });
+    expect(ping).toHaveBeenCalledWith(expect.any(Function));
+    expect(reloadWithJitter).not.toHaveBeenCalled();
+  });
+
+  test("pushWithReply does not reload on timeout if view rejoins or is destroyed before ping replies", async function () {
+    liveSocket = new LiveSocket("/live", Socket);
+    const el = liveViewDOM();
+    const view = simulateJoinedView(el, liveSocket);
+    const reloadWithJitter = jest
+      .spyOn(liveSocket, "reloadWithJitter")
+      .mockImplementation(() => {});
+    let pingCb: ((rtt: number) => void) | null = null;
+    jest.spyOn(liveSocket.getSocket(), "ping").mockImplementation((cb) => {
+      pingCb = cb as (rtt: number) => void;
+      return true;
+    });
+
+    const push = {
+      receives: [] as [string, () => void][],
+      receive(status: string, callback: () => void) {
+        this.receives.push([status, callback]);
+        return this;
+      },
+    };
+    (view["channel"] as any).push = () => push;
+
+    const result = view.pushWithReply(null, "event", { event: "save" });
+    push.receives.find(([status]) => status === "timeout")![1]();
+    await expect(result).resolves.toMatchObject({
+      type: "error",
+      error: "push timeout",
+    });
+
+    // view rejoins before ping replies
+    view["joinCount"]++;
+    pingCb!(10);
+    expect(reloadWithJitter).not.toHaveBeenCalled();
+
+    // view is destroyed before ping replies
+    push.receives = [];
+    const result2 = view.pushWithReply(null, "event", { event: "save" });
+    push.receives.find(([status]) => status === "timeout")![1]();
+    await expect(result2).resolves.toMatchObject({
+      type: "error",
+      error: "push timeout",
+    });
+
+    view.destroy();
+    pingCb!(10);
+    expect(reloadWithJitter).not.toHaveBeenCalled();
   });
 
   test("pushEvent", function () {
