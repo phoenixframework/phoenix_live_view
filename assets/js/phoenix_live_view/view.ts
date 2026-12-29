@@ -1642,18 +1642,22 @@ export default class View {
             context: { attribution: "network" },
           });
           if (this.joinCount === oldJoinCount) {
-            this.liveSocket.reloadWithJitter(this, () => {
-              this.log(
-                "timeout",
-                () => [
-                  "received timeout while communicating with server. Falling back to hard refresh for recovery",
-                ],
-                {
-                  code: "view.push-timeout-recovery",
-                  level: "error",
-                  context: { attribution: "network" },
-                },
-              );
+            this.liveSocket.getSocket().ping(() => {
+              if (this.joinCount === oldJoinCount && !this.isDestroyed()) {
+                this.liveSocket.reloadWithJitter(this, () => {
+                  this.log(
+                    "timeout",
+                    () => [
+                      "received timeout while communicating with server. Falling back to hard refresh for recovery",
+                    ],
+                    {
+                      code: "view.push-timeout-recovery",
+                      level: "error",
+                      context: { attribution: "network" },
+                    },
+                  );
+                });
+              }
             });
           }
         },
