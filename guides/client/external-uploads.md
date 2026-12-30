@@ -196,7 +196,7 @@ end
 defp presign_upload(entry, socket) do
   uploads = socket.assigns.uploads
   bucket = "phx-upload-example"
-  key = "public/#{entry.client_name}"
+  key = "public/#{entry.uuid}"
 
   config = %{
     region: "us-east-1",
@@ -220,7 +220,18 @@ end
 Here, we implemented a `presign_upload/2` function, which we passed as a
 captured anonymous function to `:external`. It generates a pre-signed URL
 for the upload and returns our `:ok` result, with a payload of metadata
-for the client, along with our unchanged socket. 
+for the client, along with our unchanged socket.
+
+> #### Security Note {: .warning}
+>
+> Use a server-generated identifier such as `entry.uuid` rather than
+> `entry.client_name` when building object keys: all `client_*` fields on
+> `Phoenix.LiveView.UploadEntry` (including `client_name` and `client_type`) are
+> untrusted client-reported metadata and can be forged even when `:accept` is
+> configured. When serving externally uploaded objects to users, validate
+> uploaded contents before exposing them and serve from an isolated domain or
+> with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`
+> rather than trusting `entry.client_type` on your application origin.
 
 Next, we add a missing module `SimpleS3Upload` to generate pre-signed URLs
 for S3. Create a file called `simple_s3_upload.ex`. Get the file's content
@@ -309,7 +320,7 @@ The new `presign_upload/2`:
 def presign_upload(entry, socket) do
   config = ExAws.Config.new(:s3)
   bucket = "bucket"
-  key = "public/#{entry.client_name}"
+  key = "public/#{entry.uuid}"
 
   {:ok, url} =
     ExAws.S3.presigned_url(config, :put, bucket, key,
